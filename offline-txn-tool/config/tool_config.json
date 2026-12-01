@@ -1,0 +1,27 @@
+{
+    "appConfigPath": "config/app_config.json",
+    "defaultDbPath": "",
+    "host": {
+        "ipOverride": null,
+        "portOverride": null,
+        "txnTimeoutSecondsOverride": null
+    },
+    "processing": {
+        "batchSize": 10,
+        "delayBetweenTxnMs": 0,
+        "stopAfterConsecutiveHostErrors": 5,
+        "backupBeforeSend": false,
+        "backupDirectory": "backups"
+    },
+    "export": {
+        "directory": "exports"
+    },
+    "logging": {
+        "directory": "logs",
+        "minimumLevel": "Information",
+        "rollingInterval": "Day",
+        "fileSizeLimitMB": 10,
+        "retainedFileCount": 30,
+        "logIsoMessages": true
+    }
+}

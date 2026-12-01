@@ -1,0 +1,65 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Pml3OfflineTool</AssemblyName>
+    <RootNamespace>Pml3OfflineTool</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!--
+    Version and release date are taken from the main pml3app so both tools always print the same:
+      - version      : ../pml3app/version
+      - release date : RELEASE_DATE in ../pml3app/src/config.c
+  -->
+  <PropertyGroup>
+    <Pml3Root>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', 'pml3app'))</Pml3Root>
+    <Pml3VersionFile>$([MSBuild]::NormalizePath('$(Pml3Root)', 'version'))</Pml3VersionFile>
+    <Pml3ConfigC>$([MSBuild]::NormalizePath('$(Pml3Root)', 'src', 'config.c'))</Pml3ConfigC>
+    <Pml3Version Condition="Exists('$(Pml3VersionFile)')">$([System.IO.File]::ReadAllText('$(Pml3VersionFile)').Trim())</Pml3Version>
+    <Pml3Version Condition="'$(Pml3Version)' == ''">0.0.0</Pml3Version>
+    <Pml3ReleaseDate Condition="Exists('$(Pml3ConfigC)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(Pml3ConfigC)')), 'RELEASE_DATE\s+"[^"]+"').Value.Replace('RELEASE_DATE', '').Replace('"', '').Trim())</Pml3ReleaseDate>
+    <Pml3ReleaseDate Condition="'$(Pml3ReleaseDate)' == ''">unknown</Pml3ReleaseDate>
+    <Version>$(Pml3Version)</Version>
+    <InformationalVersion>$(Pml3Version)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="ReleaseDate" Value="$(Pml3ReleaseDate)" />
+  </ItemGroup>
+
+  <Target Name="Pml3VersionInfo" BeforeTargets="BeforeBuild">
+    <Warning Condition="'$(Pml3Version)' == '0.0.0'" Text="pml3app version file not found at $(Pml3VersionFile); version will show 0.0.0" />
+    <Warning Condition="'$(Pml3ReleaseDate)' == 'unknown'" Text="RELEASE_DATE not found in $(Pml3ConfigC); release date will show 'unknown'" />
+    <Message Importance="high" Text="Pml3OfflineTool version $(Pml3Version), release date $(Pml3ReleaseDate)" />
+  </Target>
+
+  <!-- Single self-contained exe: nothing needs to be installed on the target machine -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+    <!-- newer native SQLite than the one Microsoft.Data.Sqlite pulls in (GHSA-2m69-gcr7-jv3q) -->
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    <PackageReference Include="Serilog" Version="4.3.0" />
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="config/tool_config.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="config/app_config.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

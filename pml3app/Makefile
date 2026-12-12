@@ -47,7 +47,7 @@ $(shell mkdir -p obj/ISO)
 $(shell mkdir -p obj/JAbtHost)
 $(shell mkdir -p obj/http-parser)
 
-all: cpsql $(APPNAME) signapp update
+all: cpsql $(APPNAME) signapp copyToTerminal
 
 cpsql:
 	cp ./pre-built/sqlite3.o ./obj/sqlite3.o

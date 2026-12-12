@@ -285,16 +285,15 @@ void safe_strncat(char *dest, size_t dest_size, const char *src, size_t n)
 }
 
 /**
- * To read a file data
+ * To read a file data.
+ * The size is taken from the opened file handle, and *outLen is set to the
+ * number of bytes actually read. Callers must use *outLen (not a fresh size
+ * lookup), since the file may keep growing (e.g. the live log file).
  */
-unsigned char *readFile(const char fileName[])
+unsigned char *readFile(const char fileName[], size_t *outLen)
 {
-    long int size = findSize(fileName);
-    if (size <= 0)
-    {
-        logErrorEx("L3-App", "Util", "readFile: invalid file size for %s", fileName);
-        return NULL;
-    }
+    if (outLen)
+        *outLen = 0;
 
     FILE *file = fopen(fileName, "rb");
     if (!file)
@@ -303,17 +302,37 @@ unsigned char *readFile(const char fileName[])
         return NULL;
     }
 
-    unsigned char *data = malloc((size_t)size);
-    if (!data)
+    struct stat st;
+    if (fstat(fileno(file), &st) != 0 || st.st_size <= 0)
     {
         fclose(file);
-        logErrorEx("L3-App", "Util", "readFile: malloc failed for size %ld", size);
+        logErrorEx("L3-App", "Util", "readFile: invalid file size for %s", fileName);
         return NULL;
     }
 
-    size_t n = fread(data, 1, (size_t)size, file);
-    logDataEx("L3-App", "Util", "Read Done, bytes read : %zu", n);
+    size_t size = (size_t)st.st_size;
+    unsigned char *data = malloc(size);
+    if (!data)
+    {
+        fclose(file);
+        logErrorEx("L3-App", "Util", "readFile: malloc failed for size %zu", size);
+        return NULL;
+    }
+
+    size_t n = fread(data, 1, size, file);
     fclose(file);
+
+    if (n == 0)
+    {
+        free(data);
+        logErrorEx("L3-App", "Util", "readFile: no data read from %s", fileName);
+        return NULL;
+    }
+
+    if (outLen)
+        *outLen = n;
+
+    logDataEx("L3-App", "Util", "Read Done, bytes read : %zu", n);
     return data;
 }
 
@@ -867,6 +886,7 @@ void ensureRequiredFilePermissions(void)
     static const char *requiredPaths[] = {
         "trxdata-pml3.db",
         "abttrxdata.db",
+        "trxarchive-pml3.db",
         "config/app_config.json",
         "config/app_data.json",
         "config/emv_config.json",

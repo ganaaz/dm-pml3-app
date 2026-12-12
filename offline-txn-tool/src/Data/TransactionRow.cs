@@ -29,6 +29,12 @@ public sealed class TransactionRow
     public string AuthCode { get; set; } = "";
     public string HostResultCode { get; set; } = "";
 
+    /// <summary>
+    /// Raw host response bytes as lowercase hex (same as pml3app HostRawResponse). Null when nothing was received
+    /// in this attempt, in which case the stored value is left as it is.
+    /// </summary>
+    public string? HostRawResponse { get; set; }
+
     /// <summary>Last four digits of the masked PAN, for logs (same idea as pml3app lastPanDigit).</summary>
     public string PanTail => MaskedPan.Length >= 4 ? MaskedPan[^4..] : MaskedPan;
 }

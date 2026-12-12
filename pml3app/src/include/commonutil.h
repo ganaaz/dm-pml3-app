@@ -2,6 +2,7 @@
 #define COMMONUTIL_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <uuid/uuid.h>
 
 #include "config.h"
@@ -47,7 +48,7 @@ void printDiskMemory();
 /**
  * To read a file data
  */
-unsigned char *readFile(const char fileName[]);
+unsigned char *readFile(const char fileName[], size_t *outLen);
 
 /**
  * to find the size of the file

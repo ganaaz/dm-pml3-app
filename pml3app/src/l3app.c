@@ -36,6 +36,7 @@
 #include "include/tlvhelper.h"
 #include "include/test.h"
 #include "include/abtdbmanager.h"
+#include "include/archivemanager.h"
 
 #if (CVEND_SDK_VERSION < 2010000)
 #error "Please use firmware and SDK >= 02.01.00"
@@ -52,6 +53,7 @@ pthread_t keyInjectionThread;
 pthread_t hostOfflineThread;
 pthread_t abtHostThread;
 pthread_t abtHouseKeepingThread;
+pthread_t archiveHouseKeepingThread;
 pthread_t reversalThread;
 pthread_t mainAppThread;
 
@@ -299,6 +301,7 @@ int main(void)
 #define TH_FETCH_DATA (1 << 5)
 #define TH_USB_MESSAGE (1 << 6)
 #define TH_MAIN_APP (1 << 7)
+#define TH_ARCHIVE_HOUSEKEEP (1 << 9)
 
     if (pthread_create(&transactionThread, NULL, processTransaction, NULL) != 0)
     {
@@ -334,6 +337,13 @@ int main(void)
         goto cleanup;
     }
     started |= TH_ABT_HOUSEKEEP;
+
+    if (pthread_create(&archiveHouseKeepingThread, NULL, houseKeepingArchiveTransactions, NULL) != 0)
+    {
+        logErrorEx("L3-App", "", "Failed to create archiveHouseKeepingThread: %s", strerror(errno));
+        goto cleanup;
+    }
+    started |= TH_ARCHIVE_HOUSEKEEP;
 
     if (pthread_create(&fetchDataThread, NULL, createAndListenForFetchData, NULL) != 0)
     {
@@ -402,6 +412,12 @@ cleanup:
         pthread_join(abtHouseKeepingThread, NULL);
         logErrorEx("L3-App", "", "abtHouseKeepingThread exited");
     }
+    if (started & TH_ARCHIVE_HOUSEKEEP)
+    {
+        pthread_cancel(archiveHouseKeepingThread);
+        pthread_join(archiveHouseKeepingThread, NULL);
+        logErrorEx("L3-App", "", "archiveHouseKeepingThread exited");
+    }
     if (started & TH_FETCH_DATA)
     {
         pthread_cancel(fetchDataThread);
@@ -427,6 +443,8 @@ cleanup:
         logErrorEx("L3-App", "", "transactionThread exited");
     }
 
+    closeArchiveDb();
+
     printDiskMemory();
     logErrorEx("L3-App", "", "Application shut down");
     if (reboot_requested)
@@ -442,7 +460,7 @@ cleanup:
     }
 
     int expectedThreads = TH_TRANSACTION | TH_HOST_OFFLINE | TH_REVERSAL | TH_ABT_HOST |
-                          TH_ABT_HOUSEKEEP | TH_FETCH_DATA | TH_USB_MESSAGE | TH_MAIN_APP;
+                          TH_ABT_HOUSEKEEP | TH_ARCHIVE_HOUSEKEEP | TH_FETCH_DATA | TH_USB_MESSAGE | TH_MAIN_APP;
     if (appConfig.forceKeyInjection)
         expectedThreads |= TH_KEY_INJECTION;
 

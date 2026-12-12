@@ -65,6 +65,8 @@
     "abtDataRetentionPeriodInDays": 1,
     "abtCleanupTimeHHMM": "18:32",
     "abtHostPushBatchCount": 2,
+    "onlineTxnsExpiry": 3,
+    "offlineTxnsExpiry": 3,
     "useAirtelHost": false,
     "airtelHostIP": "10.0.0.20",
     "airtelHostPort": 8443,
@@ -95,15 +97,6 @@
         { "app_exiting": ["N", "N", "N", "N", "N"] }
     ],
     "keys": [
-        {
-            "label": "RUPAY_PRM_ACQ_101001",
-            "mkLabel": "APB_NCMC_CSA",
-            "slot": 4,
-            "mkVersion": 0,
-            "astId": "00A3",
-            "pkcsId": "0015",
-            "type": "RUPAY_SERVICE"
-        },
         {
             "label": "BDK_SBI_01",
             "slot": 4,

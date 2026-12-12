@@ -104,6 +104,14 @@ void *processTransaction(void *arg)
         pthread_mutex_lock(&lockFeigTrx);
         canRun = canRunTransaction;
         devStatus = DEVICE_STATUS;
+        // Safety net: no transaction is running, so a lingering
+        // "Stopping Search" status must be cleared, otherwise all
+        // further commands are rejected with "stopping, wait".
+        if (canRun == false && appData.status == APP_STATUS_STOPPING_SEARCH)
+        {
+            logInfo("Search thread idle while in stopping state, resetting to Ready");
+            changeAppState(APP_STATUS_READY);
+        }
         pthread_mutex_unlock(&lockFeigTrx);
 
         // If there is no request to run then dont run anything
@@ -117,6 +125,26 @@ void *processTransaction(void *arg)
         {
             usleep(50 * 1000); // 50ms — avoid busy spin
             continue;
+        }
+
+        // For online transactions that can leave a reversal behind, make sure no earlier reversal is
+        // pending before waiting for the next card. This matters in loop mode, where the search card
+        // check is done only once for the whole loop. Done here (before the tap) to keep the card time short.
+        if (strcmp(appData.trxType, TRXTYPE_BALANCE_UPDATE) == 0 ||
+            strcmp(appData.trxType, TRXTYPE_MONEY_ADD) == 0 ||
+            strcmp(appData.trxType, TRXTYPE_SERVICE_CREATE) == 0)
+        {
+            if (pushPendingReversals() == false)
+            {
+                logWarnEx(currentTrxType, lastPanDigit, "Reversal still pending, not starting the next %s", appData.trxType);
+                pthread_mutex_lock(&lockFeigTrx);
+                canRunTransaction = false;
+                sendStatusMessageToClient(STATUS_REVERSAL_PENDING);
+                changeAppState(APP_STATUS_READY);
+                displayLight(LED_ST_APP_STARTED);
+                pthread_mutex_unlock(&lockFeigTrx);
+                continue;
+            }
         }
 
         logInfoEx(currentTrxType, lastPanDigit, "Going to run the transaction");

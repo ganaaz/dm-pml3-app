@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <json-c/json.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #include "include/config.h"
 #include "include/commonutil.h"
@@ -19,6 +20,7 @@
 #include "ISO/log.h"
 #include "ISO/utils.h"
 #include "include/abtinittable.h"
+#include "include/archivemanager.h"
 
 #define VERSION "1.0.10"
 #define RELEASE_DATE "19-Nov-2026"
@@ -85,6 +87,8 @@ int initConfig()
 
     initTransactionTable();
     initAbtTrxTable();
+    if (initArchiveDb() != 0)
+        logErrorEx("L3-App", "Config", "Archive db init failed, will retry on fetch ack / purge");
 
     int result = initializeHostStaticData();
     return result;
@@ -100,6 +104,13 @@ void initTransactionTable()
         fprintf(stderr, "Can't open database: %s\n", sqlite3_errmsg(sqlite3Db));
         exit(-1);
     }
+
+    // Other processes read / update this db; a newly created file gets the process umask
+    if (chmod("trxdata-pml3.db", 0666) != 0)
+        logWarnEx("L3-App", "Config", "Failed to set permission on trxdata-pml3.db");
+
+    // The archive move uses a second connection on this db, wait for its lock instead of failing
+    sqlite3_busy_timeout(sqlite3Db, 5000);
 
     doVaccumTrxDb();
 
@@ -193,6 +204,8 @@ void initTransactionTable()
 
     addColumnIfNotExists(sqlite3Db, "Transactions", "IsReversalAutoCleared", "INT");
     addColumnIfNotExists(sqlite3Db, "Transactions", "ReversalRetryCount", "INT");
+    addColumnIfNotExists(sqlite3Db, "Transactions", "HostRawResponse", "TEXT");
+    addColumnIfNotExists(sqlite3Db, "Transactions", "ReversalRawResponse", "TEXT");
 
     const char *secondaryIndexQueries[] = {
         "CREATE INDEX IF NOT EXISTS Txn_status_idx ON Transactions(HostStatus, TxnStatus, ProcessingCode);",
@@ -316,6 +329,8 @@ void printConfig()
     logInfoEx("Config", "", "ABT Retention Period in days : %d", appConfig.abtDataRetentionPeriodInDays);
     logInfoEx("Config", "", "ABT daily cleanup time : %s", appConfig.abtCleanupTimeHHMM);
     logInfoEx("Config", "", "ABT Host Push Batch Count : %d", appConfig.abtHostPushBatchCount);
+    logInfoEx("Config", "", "Online txns expiry in days : %d", appConfig.onlineTxnsExpiry);
+    logInfoEx("Config", "", "Offline txns expiry in days : %d", appConfig.offlineTxnsExpiry);
 
     logInfoEx("Config", "", "Paytm Max Log Count : %d", appConfig.paytmLogCount);
     logInfoEx("Config", "", "Paytm Max Log Size : %d", appConfig.paytmMaxLogSizeKb);
@@ -897,6 +912,28 @@ void loadAppConfig()
         appConfig.abtHostPushBatchCount = 10;
     }
 
+    // Archive retention of acknowledged txns, defaults keep existing app_config.json files valid
+    appConfig.onlineTxnsExpiry = TXN_EXPIRY_DEFAULT_DAYS;
+    if (json_object_object_get(jObject, CONFIG_KEY_ONLINE_TXNS_EXPIRY) != NULL)
+        appConfig.onlineTxnsExpiry = json_object_get_int(json_object_object_get(jObject, CONFIG_KEY_ONLINE_TXNS_EXPIRY));
+
+    appConfig.offlineTxnsExpiry = TXN_EXPIRY_DEFAULT_DAYS;
+    if (json_object_object_get(jObject, CONFIG_KEY_OFFLINE_TXNS_EXPIRY) != NULL)
+        appConfig.offlineTxnsExpiry = json_object_get_int(json_object_object_get(jObject, CONFIG_KEY_OFFLINE_TXNS_EXPIRY));
+
+    if (!isValidTxnExpiry(appConfig.onlineTxnsExpiry))
+    {
+        logWarnEx("Config", "", "onlineTxnsExpiry %d out of range %d-%d, using %d", appConfig.onlineTxnsExpiry,
+                  TXN_EXPIRY_MIN_DAYS, TXN_EXPIRY_MAX_DAYS, TXN_EXPIRY_DEFAULT_DAYS);
+        appConfig.onlineTxnsExpiry = TXN_EXPIRY_DEFAULT_DAYS;
+    }
+    if (!isValidTxnExpiry(appConfig.offlineTxnsExpiry))
+    {
+        logWarnEx("Config", "", "offlineTxnsExpiry %d out of range %d-%d, using %d", appConfig.offlineTxnsExpiry,
+                  TXN_EXPIRY_MIN_DAYS, TXN_EXPIRY_MAX_DAYS, TXN_EXPIRY_DEFAULT_DAYS);
+        appConfig.offlineTxnsExpiry = TXN_EXPIRY_DEFAULT_DAYS;
+    }
+
     if (json_object_object_get(jObject, CONFIG_KEY_USE_AIRTEL_HOST) != NULL)
     {
         json_bool jUseAirtelHost = json_object_get_boolean(json_object_object_get(jObject, CONFIG_KEY_USE_AIRTEL_HOST));
@@ -1217,6 +1254,8 @@ void saveConfig()
     json_object_object_add(jobj, CONFIG_KEY_ABT_RETENTION_DAYS, json_object_new_int(appConfig.abtDataRetentionPeriodInDays));
     json_object_object_add(jobj, CONFIG_KEY_ABT_CLEANUP_TIME, json_object_new_string(appConfig.abtCleanupTimeHHMM));
     json_object_object_add(jobj, CONFIG_KEY_ABT_HOST_PUSH_BATCH_COUNT, json_object_new_int(appConfig.abtHostPushBatchCount));
+    json_object_object_add(jobj, CONFIG_KEY_ONLINE_TXNS_EXPIRY, json_object_new_int(appConfig.onlineTxnsExpiry));
+    json_object_object_add(jobj, CONFIG_KEY_OFFLINE_TXNS_EXPIRY, json_object_new_int(appConfig.offlineTxnsExpiry));
     json_object_object_add(jobj, CONFIG_KEY_USE_AIRTEL_HOST, json_object_new_boolean(appConfig.useAirtelHost));
     json_object_object_add(jobj, CONFIG_KEY_AIRTEL_HOST_IP, json_object_new_string(appConfig.airtelHostIP));
     json_object_object_add(jobj, CONFIG_KEY_AIRTEL_HOST_PORT, json_object_new_int(appConfig.airtelHostPort));
@@ -1318,6 +1357,36 @@ int parseConfigAndUpdate(const char *data)
 
     if (jGeneral != NULL)
     {
+        // Validate the archive expiry first, so an invalid value rejects the whole request unchanged
+        const char *expiryKeys[] = {CONFIG_KEY_ONLINE_TXNS_EXPIRY, CONFIG_KEY_OFFLINE_TXNS_EXPIRY};
+        for (size_t k = 0; k < sizeof(expiryKeys) / sizeof(expiryKeys[0]); k++)
+        {
+            json_object *jExpiry = json_object_object_get(jGeneral, expiryKeys[k]);
+            if (jExpiry == NULL)
+                continue;
+
+            int val = json_object_get_int(jExpiry);
+            if (!json_object_is_type(jExpiry, json_type_int) || !isValidTxnExpiry(val))
+            {
+                logErrorEx("Config", "", "Invalid %s : %s, allowed %d-%d days, config not updated",
+                           expiryKeys[k], json_object_to_json_string(jExpiry), TXN_EXPIRY_MIN_DAYS, TXN_EXPIRY_MAX_DAYS);
+                json_object_put(jObject);
+                return ERR_INVALID_CONFIG_VALUE;
+            }
+        }
+
+        if (json_object_object_get(jGeneral, CONFIG_KEY_ONLINE_TXNS_EXPIRY) != NULL)
+        {
+            appConfig.onlineTxnsExpiry = json_object_get_int(json_object_object_get(jGeneral, CONFIG_KEY_ONLINE_TXNS_EXPIRY));
+            logDataEx("L3-App", "Config", "Updated onlineTxnsExpiry : %d", appConfig.onlineTxnsExpiry);
+        }
+
+        if (json_object_object_get(jGeneral, CONFIG_KEY_OFFLINE_TXNS_EXPIRY) != NULL)
+        {
+            appConfig.offlineTxnsExpiry = json_object_get_int(json_object_object_get(jGeneral, CONFIG_KEY_OFFLINE_TXNS_EXPIRY));
+            logDataEx("L3-App", "Config", "Updated offlineTxnsExpiry : %d", appConfig.offlineTxnsExpiry);
+        }
+
         if (json_object_object_get(jGeneral, CONFIG_KEY_WAIT_WRITE_CARD) != NULL)
         {
             int writeWaitTime = json_object_get_int(json_object_object_get(jGeneral, CONFIG_KEY_WAIT_WRITE_CARD));

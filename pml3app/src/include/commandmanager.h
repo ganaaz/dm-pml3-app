@@ -171,6 +171,11 @@ int performReboot();
 void changeAppState(enum app_status status);
 
 /**
+ * Send a status message (e.g. STATUS_REVERSAL_PENDING) to the client socket and serial port
+ **/
+void sendStatusMessageToClient(const char *status);
+
+/**
  * To handle message for fetch commands
  */
 char *handleClientFetchMessage(const char *data);

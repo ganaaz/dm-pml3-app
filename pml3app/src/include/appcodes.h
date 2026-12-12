@@ -232,6 +232,8 @@
 #define CONFIG_KEY_ABT_RETENTION_DAYS "abtDataRetentionPeriodInDays"
 #define CONFIG_KEY_ABT_CLEANUP_TIME "abtCleanupTimeHHMM"
 #define CONFIG_KEY_ABT_HOST_PUSH_BATCH_COUNT "abtHostPushBatchCount"
+#define CONFIG_KEY_ONLINE_TXNS_EXPIRY "onlineTxnsExpiry"
+#define CONFIG_KEY_OFFLINE_TXNS_EXPIRY "offlineTxnsExpiry"
 #define CONFIG_KEY_USE_AIRTEL_HOST "useAirtelHost"
 #define CONFIG_KEY_AIRTEL_HOST_IP "airtelHostIP"
 #define CONFIG_KEY_AIRTEL_HOST_PORT "airtelHostPort"

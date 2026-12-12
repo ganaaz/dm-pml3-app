@@ -503,8 +503,10 @@ ISO8583_ERROR_CODES parse_simple_field(ISO8583_TXN_RESP_OBJECT *resp_txn_obj, IS
     in: txn_obj : {Type : ISO8583_TXN_REQ_OBJECT*} : Transaction Request Object got from get_transaction_object() and set all the required fields then pass it.
     in: txn : {Type : TRANSACTION} : Transaction type to be processed.
     out: resp : {Type : ISO8583_TXN_RESP_OBJECT*} : Transaction Response Object post processing the transaction with Host.
+    out: raw_response_hex : {Type : char**} : Optional (may be NULL). Malloc'd hex string of the raw bytes received from host, set whenever
+                            a response was received (even if parsing fails), else NULL. Caller must free.
     out: {Type : ISO8583_ERROR_CODES} : Status code : return TXN_SUCCESS if Success, Other ErrorCodes(ISO8583_ERROR_CODES) if failure.
 */
-ISO8583_ERROR_CODES process_transaction(ISO8583_TXN_REQ_OBJECT *txn_obj, TRANSACTION txn, ISO8583_TXN_RESP_OBJECT **resp);
+ISO8583_ERROR_CODES process_transaction(ISO8583_TXN_REQ_OBJECT *txn_obj, TRANSACTION txn, ISO8583_TXN_RESP_OBJECT **resp, char **raw_response_hex);
 
 #endif /* ISO8583_H */

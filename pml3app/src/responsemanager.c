@@ -1,4 +1,6 @@
 #include <string.h>
+#include <stdlib.h>
+#include <limits.h>
 #include <json-c/json.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -9,6 +11,7 @@
 #include "include/responsemanager.h"
 #include "include/commonutil.h"
 #include "include/commandmanager.h"
+#include "include/serialmanager.h"
 #include "include/logutil.h"
 #include "include/config.h"
 #include "include/appcodes.h"
@@ -194,18 +197,29 @@ char *buildDownloadFileMessage(const char *fileName)
         return buildCommandResponseMessage(COMMAND_DOWNLOAD_FILE, STATUS_FAILURE, ERR_FILE_NOT_FOUND);
     }
 
-    unsigned char *data = readFile(fileName);
-    long int size = findSize(fileName);
-    if (data == NULL)
+    // Use the size of the buffer readFile actually filled. Do NOT re-query the
+    // file size here: the file (e.g. the live log) can grow between the read
+    // and a second size lookup, which caused EVP_EncodeBlock to read past the
+    // end of the buffer (SIGSEGV).
+    size_t size = 0;
+    unsigned char *data = readFile(fileName, &size);
+    if (data == NULL || size == 0 || size > INT_MAX / 2)
     {
+        free(data);
         logDataEx(currentTrxType, lastPanDigit, "Failed to read file : %s", fileName);
         return buildCommandResponseMessage(COMMAND_DOWNLOAD_FILE, STATUS_FAILURE, ERR_GENERIC);
     }
 
-    logDataEx(currentTrxType, lastPanDigit, "Going to encode the data with size : %ld", size);
+    logDataEx(currentTrxType, lastPanDigit, "Going to encode the data with size : %zu", size);
 
-    int encodedLen = 4 * ((size + 2) / 3) + 1;
+    size_t encodedLen = 4 * ((size + 2) / 3) + 1;
     char *encoded = (char *)malloc(encodedLen);
+    if (encoded == NULL)
+    {
+        free(data);
+        logDataEx(currentTrxType, lastPanDigit, "malloc failed for encoded size : %zu", encodedLen);
+        return buildCommandResponseMessage(COMMAND_DOWNLOAD_FILE, STATUS_FAILURE, ERR_GENERIC);
+    }
     EVP_EncodeBlock((unsigned char *)encoded, data, (int)size);
     free(data);
 
@@ -676,6 +690,7 @@ void sendBalanceMessage(struct transactionData trxData)
     json_object *jDataObject = json_object_new_object();
     json_object_object_add(jDataObject, "transactionId", json_object_new_string(trxData.transactionId));
     json_object_object_add(jDataObject, "aid", jAID);
+    json_object_object_add(jDataObject, "trxType", json_object_new_string(trxData.trxType));
     json_object_object_add(jDataObject, "aid_label", jAIDLabel);
     json_object_object_add(jDataObject, "token", jToken);
     json_object_object_add(jDataObject, "pan", jPan);
@@ -704,7 +719,7 @@ void sendBalanceMessage(struct transactionData trxData)
     // Write to serial port
     if (IS_SERIAL_CONNECTED == 1)
     {
-        write(SERIAL_PORT, result, strlen(result));
+        serialWrite(result, strlen(result));
     }
 
     json_object_put(jobj); // clean json memory
@@ -753,7 +768,7 @@ void sendAbtCardPresented(struct transactionData trxData)
     // Write to serial port
     if (IS_SERIAL_CONNECTED == 1)
     {
-        write(SERIAL_PORT, result, strlen(result));
+        serialWrite(result, strlen(result));
     }
 
     json_object_put(jobj); // clean json memory
@@ -879,6 +894,7 @@ void sendTransactionProcessedMessage(struct transactionData trxData, const char 
 
     json_object *jDataObject = json_object_new_object();
     json_object_object_add(jDataObject, "counter", jCounter);
+    json_object_object_add(jDataObject, "trxType", json_object_new_string(trxData.trxType));
     json_object_object_add(jDataObject, "pan", jPan);
     json_object_object_add(jDataObject, "tuid", jTuid);
     json_object_object_add(jDataObject, "token", jToken);
@@ -960,7 +976,7 @@ void sendTransactionProcessedMessage(struct transactionData trxData, const char 
     // Write to serial port
     if (IS_SERIAL_CONNECTED == 1)
     {
-        write(SERIAL_PORT, result, strlen(result));
+        serialWrite(result, strlen(result));
     }
 
     logDataEx(currentTrxType, lastPanDigit, "Message sent");
@@ -1055,6 +1071,8 @@ char *buildGetConfigMessage()
     json_object_object_add(jGeneralObject, CONFIG_KEY_ABT_RETENTION_DAYS, json_object_new_int(appConfig.abtDataRetentionPeriodInDays));
     json_object_object_add(jGeneralObject, CONFIG_KEY_ABT_CLEANUP_TIME, json_object_new_string(appConfig.abtCleanupTimeHHMM));
     json_object_object_add(jGeneralObject, CONFIG_KEY_ABT_HOST_PUSH_BATCH_COUNT, json_object_new_int(appConfig.abtHostPushBatchCount));
+    json_object_object_add(jGeneralObject, CONFIG_KEY_ONLINE_TXNS_EXPIRY, json_object_new_int(appConfig.onlineTxnsExpiry));
+    json_object_object_add(jGeneralObject, CONFIG_KEY_OFFLINE_TXNS_EXPIRY, json_object_new_int(appConfig.offlineTxnsExpiry));
 
     json_object_object_add(jGeneralObject, CONFIG_KEY_USE_AIRTEL_HOST, json_object_new_boolean(appConfig.useAirtelHost));
     json_object_object_add(jGeneralObject, CONFIG_KEY_AIRTEL_HOST_IP, json_object_new_string(appConfig.airtelHostIP));

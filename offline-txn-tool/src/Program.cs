@@ -241,6 +241,8 @@ public static class Program
                 Log.Information("DB opened : {Path}", full);
                 if (repo.MissingOptional.Count > 0)
                     Ui.Warn($"DB is missing optional columns ({string.Join(", ", repo.MissingOptional)}); empty values are used for them.");
+                if (!repo.HasHostRawResponse)
+                    Ui.Warn("DB has no HostRawResponse column (older pml3app); raw host responses will not be stored.");
                 return repo;
             }
             catch (Exception ex)

@@ -417,9 +417,9 @@ void handleSecondTapNotPresented()
         if (strcmp(currentTxnData.txnStatus, STATUS_FAILURE) == 0 &&
             strcmp(currentTxnData.hostResponseCode, "00") == 0)
         {
-            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but card failed, so generating reversal with code : %s", REVERSAL_CODE_E2);
+            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but no card, so generating reversal with code : %s", REVERSAL_CODE_E2);
             updateReversalStatusOnly(currentTxnData.transactionId, STATUS_PENDING);
-            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but card failed, so generating reversal");
+            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but no card, so generating reversal");
             performReversal(currentTxnData.transactionId, false, "E2");
         }
     }

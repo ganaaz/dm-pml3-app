@@ -1,5 +1,6 @@
 #include <unistd.h>
 #include <string.h>
+#include <pthread.h>
 #include <openssl/hmac.h>
 
 #include <libpay/tlv.h>
@@ -29,6 +30,92 @@ extern char currentTrxType[100];
 extern char lastPanDigit[10];
 
 bool isOfflineTrxOngoing = false;
+
+/**
+ * Host lock: serializes every online exchange that can create or send a reversal
+ * (balance update, money add, service create, reversal). It is held for the whole
+ * "mark reversal pending -> send -> store result" sequence, so the reversal thread
+ * can never pick up (and reverse) a transaction that is still waiting for the host.
+ * Recursive, because the money add / card failure flows call performReversal while holding it.
+ **/
+static pthread_mutex_t hostLock;
+static pthread_once_t hostLockOnce = PTHREAD_ONCE_INIT;
+
+/* Set by the command thread to make the reversal thread run now instead of waiting for its interval */
+static _Atomic int reversalRunRequested = 0;
+
+/* Upper bound of distinct pending reversals pushed in one go */
+#define MAX_REVERSALS_PER_PUSH 10
+
+static void initHostLock(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&hostLock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static void lockHost(void)
+{
+    pthread_once(&hostLockOnce, initHostLock);
+    pthread_mutex_lock(&hostLock);
+}
+
+static void unlockHost(void)
+{
+    pthread_mutex_unlock(&hostLock);
+}
+
+/**
+ * Ask the reversal thread to run immediately (non blocking)
+ **/
+void requestImmediateReversal()
+{
+    reversalRunRequested = 1;
+}
+
+/**
+ * Push every pending reversal to the host.
+ * Returns true when no reversal is pending anymore, false if one could not be cleared.
+ **/
+bool pushPendingReversals()
+{
+    lockHost();
+
+    bool cleared = false;
+    char lastTransactionId[38] = {0};
+    int attempt = 0;
+
+    for (attempt = 0; attempt < MAX_REVERSALS_PER_PUSH; attempt++)
+    {
+        char transactionId[38] = {0};
+        if (isTherePendingReversal(transactionId) == false)
+        {
+            cleared = true;
+            break;
+        }
+
+        if (strcmp(transactionId, lastTransactionId) == 0)
+        {
+            logWarnEx(currentTrxType, lastPanDigit, "Reversal for %s is still pending after retry", transactionId);
+            break;
+        }
+
+        safe_strcpy(lastTransactionId, sizeof(lastTransactionId), transactionId);
+        logInfoEx(currentTrxType, lastPanDigit, "Pushing pending reversal for transaction : %s", transactionId);
+        performReversal(transactionId, true, "E2");
+    }
+
+    if (attempt == MAX_REVERSALS_PER_PUSH)
+    {
+        char transactionId[38] = {0};
+        cleared = (isTherePendingReversal(transactionId) == false);
+    }
+
+    unlockHost();
+    return cleared;
+}
 
 /**
  * Initialize the static data for the host communication
@@ -127,6 +214,10 @@ TransactionTable processHostOfflineTxn(TransactionTable trxData)
     ISO8583_ERROR_CODES ret = TXN_FAILED;
 
     ret = process_offline_sale_transaction(&offline_sale_req, &offline_sale_resp);
+
+    updateHostRawResponse(trxData.transactionId, HOST_RAW_RESPONSE_TXN, offline_sale_resp.RAW_RESPONSE_HEX);
+    free(offline_sale_resp.RAW_RESPONSE_HEX);
+    offline_sale_resp.RAW_RESPONSE_HEX = NULL;
 
     free(offline_sale_req.DE55_ICC_DATA.value);
     free(offline_sale_req.DE63_NARRATION_DATA.value);
@@ -268,7 +359,14 @@ void *startReversalThread()
     while (1)
     {
         logDataEx(currentTrxType, lastPanDigit, "Initiating the reversal process, counter : %d", counter);
+
+        // Do not allow cancellation while holding the host lock / talking to the host,
+        // otherwise a cancelled thread could leave the host lock held and hang the shutdown.
+        int oldCancelState;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldCancelState);
         verifyAndDoReversal();
+        pthread_setcancelstate(oldCancelState, NULL);
+
         logDataEx(currentTrxType, lastPanDigit, "Reversal process done. Now sleeping for %d seconds.", waitTime);
         counter++;
 
@@ -278,6 +376,12 @@ void *startReversalThread()
             {
                 logErrorEx("L3-App", "Reversal", "Shutting down the reversal thread");
                 return NULL;
+            }
+            if (reversalRunRequested)
+            {
+                logInfoEx("L3-App", "Reversal", "Immediate reversal run requested");
+                reversalRunRequested = 0;
+                break;
             }
             sleep(1);
         }
@@ -294,7 +398,10 @@ void verifyAndDoReversal()
     {
         logInfoEx(currentTrxType, lastPanDigit, "There is a pending reversal, trying to send to host");
         logInfoEx(currentTrxType, lastPanDigit, "Transaction id for reversal : %s", transactionId);
-        performReversal(transactionId, true, "E2");
+        if (pushPendingReversals() == false)
+        {
+            logWarnEx(currentTrxType, lastPanDigit, "Pending reversal(s) could not be cleared, will retry later");
+        }
 
         // if (isReversalOngoing == true)
         // {
@@ -330,7 +437,27 @@ void verifyAndDoReversal()
 /**
  * Perform the reversal with host
  **/
+static void performReversalLocked(const char *transactionId, bool isTimeOut, const char *responseCode);
+
 void performReversal(const char *transactionId, bool isTimeOut, const char *responseCode)
+{
+    lockHost();
+
+    // Another thread may have already sent (or cleared) this reversal while we were waiting for the lock
+    TransactionTable current = getTransactionTableData(transactionId);
+    if (strcmp(current.reversalStatus, STATUS_PENDING) != 0)
+    {
+        logInfoEx(currentTrxType, lastPanDigit, "Reversal for %s is not pending anymore (status : %s), skipping",
+                  transactionId, current.reversalStatus);
+        unlockHost();
+        return;
+    }
+
+    performReversalLocked(transactionId, isTimeOut, responseCode);
+    unlockHost();
+}
+
+static void performReversalLocked(const char *transactionId, bool isTimeOut, const char *responseCode)
 {
     logInfoEx(currentTrxType, lastPanDigit, "Going to perform the reversal for transaction : %s", transactionId);
     logInfoEx(currentTrxType, lastPanDigit, "Time out scenario : %d", isTimeOut);
@@ -390,6 +517,10 @@ void performReversal(const char *transactionId, bool isTimeOut, const char *resp
         txn = REVERSAL_TIMEOUT;
 
     ISO8583_ERROR_CODES ret = process_reversal_transaction(&reversal_request, &reversal_response, txn);
+
+    updateHostRawResponse(transactionId, HOST_RAW_RESPONSE_REVERSAL, reversal_response.RAW_RESPONSE_HEX);
+    free(reversal_response.RAW_RESPONSE_HEX);
+    reversal_response.RAW_RESPONSE_HEX = NULL;
 
     logDataEx(currentTrxType, lastPanDigit, "Reversal Return code : %d", ret);
 
@@ -471,6 +602,10 @@ const char *getHostErrorString(ISO8583_ERROR_CODES errorCode)
         return "Parse validation failed";
         break;
 
+    case TXN_REVERSAL_PENDING:
+        return "Previous reversal pending, not sent to host";
+        break;
+
     default:
         return "Error in processing with the host.";
         break;
@@ -512,10 +647,32 @@ void performHostBalanceUpdate(struct transactionData trxData, long batchCounter,
     memcpy(bal_update_req.DE56_BATCH_NUMBER, batch, sizeof(batch));
     memcpy(bal_update_req.DE62_INVOICE_NUMBER, stan, sizeof(stan));
 
+    lockHost();
+
+    // Never send a new balance update while an earlier one may still be live on the host
+    bool canSendToHost = pushPendingReversals();
+
     createTxnDataForOnline(trxData);
 
     BALANCE_UPDATE_RESPONSE bal_update_resp;
-    ISO8583_ERROR_CODES ret = process_balance_update_transaction(&bal_update_req, &bal_update_resp);
+    memset(&bal_update_resp, 0, sizeof(bal_update_resp));
+    ISO8583_ERROR_CODES ret = TXN_REVERSAL_PENDING;
+    bool requestSent = false;
+
+    if (canSendToHost)
+    {
+        // Mark the reversal pending BEFORE sending, it is cleared only when a valid response is received.
+        // This covers timeouts, unparsable responses and the app/device going down mid transaction.
+        updateReversalStatusOnly(trxData.transactionId, STATUS_PENDING);
+
+        iso8583_clear_request_sent();
+        ret = process_balance_update_transaction(&bal_update_req, &bal_update_resp);
+        requestSent = iso8583_was_request_sent();
+    }
+    else
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "Earlier reversal still pending, balance update not sent to host");
+    }
 
     free(bal_update_req.DE55_ICC_DATA.value);
 
@@ -556,14 +713,20 @@ void performHostBalanceUpdate(struct transactionData trxData, long batchCounter,
         logErrorEx(currentTrxType, lastPanDigit, "Host data failed with error code : %d", ret);
     }
 
-    doBalanceUpdateHostResponseInDb(bal_update_resp, trxData.transactionId, ret);
+    updateHostRawResponse(trxData.transactionId, HOST_RAW_RESPONSE_TXN, bal_update_resp.RAW_RESPONSE_HEX);
+    free(bal_update_resp.RAW_RESPONSE_HEX);
+    bal_update_resp.RAW_RESPONSE_HEX = NULL;
+
+    doBalanceUpdateHostResponseInDb(bal_update_resp, trxData.transactionId, ret, requestSent);
+
+    unlockHost();
 }
 
 /**
  * Update the balance update txn host response in db
  **/
 void doBalanceUpdateHostResponseInDb(BALANCE_UPDATE_RESPONSE bal_update_resp,
-                                     const char *transactionId, int hostResult)
+                                     const char *transactionId, int hostResult, bool requestSent)
 {
     TransactionTable trxTable = getTransactionTableData(transactionId);
     logDataEx(currentTrxType, lastPanDigit, "Transaction id received : %s", trxTable.transactionId);
@@ -670,15 +833,17 @@ void doBalanceUpdateHostResponseInDb(BALANCE_UPDATE_RESPONSE bal_update_resp,
         }
 
         memset(trxTable.reversalStatus, 0, sizeof(trxTable.reversalStatus));
-        if (hostResult == TXN_RECEIVE_FROM_HOST_FAILED ||
-            hostResult == TXN_RECEIVE_FROM_HOST_TIMEOUT)
+        if (requestSent)
         {
+            // Request reached the host but no valid response was obtained (timeout, connection
+            // dropped, unparsable response...). The host may have processed it, so reverse it.
+            logInfoEx(currentTrxType, lastPanDigit, "Request was sent but no valid response, reversal required");
             sprintf(trxTable.reversalStatus, STATUS_PENDING);
             isReversal = true;
         }
         else
         {
-            logInfoEx(currentTrxType, lastPanDigit, "Host failed with error, No Reversal required");
+            logInfoEx(currentTrxType, lastPanDigit, "Request never reached the host, No Reversal required");
         }
     }
 
@@ -686,7 +851,7 @@ void doBalanceUpdateHostResponseInDb(BALANCE_UPDATE_RESPONSE bal_update_resp,
 
     if (isReversal)
     {
-        // performReversal(transactionId, true, "E2");
+        performReversal(transactionId, true, "E2");
     }
 }
 
@@ -726,6 +891,9 @@ void performHostServiceCreate(struct transactionData trxData, long batchCounter,
 
     memcpy(service_create_req.DE56_BATCH_NUMBER, batch, sizeof(batch));
     memcpy(service_create_req.DE62_INVOICE_NUMBER, stan, sizeof(stan));
+
+    // Serialize with reversals / other online transactions (no reversal is needed for service create)
+    lockHost();
 
     createTxnDataForOnline(trxData);
 
@@ -771,7 +939,13 @@ void performHostServiceCreate(struct transactionData trxData, long batchCounter,
         logErrorEx(currentTrxType, lastPanDigit, "Service Create Host data failed with error code : %d", ret);
     }
 
+    updateHostRawResponse(trxData.transactionId, HOST_RAW_RESPONSE_TXN, service_create_resp.RAW_RESPONSE_HEX);
+    free(service_create_resp.RAW_RESPONSE_HEX);
+    service_create_resp.RAW_RESPONSE_HEX = NULL;
+
     doServiceCreateUpdateHostResponseInDb(service_create_resp, trxData.transactionId, ret);
+
+    unlockHost();
 }
 
 /**
@@ -968,12 +1142,34 @@ void performHostMoneyAdd(struct transactionData trxData, long batchCounter,
     memcpy(money_add_req.DE63_FUND_TYPE.value, de63Data, 124);
     money_add_req.DE63_FUND_TYPE.value[124] = '\0';
 
+    lockHost();
+
+    // Never send a new money add while an earlier one may still be live on the host
+    bool canSendToHost = pushPendingReversals();
+
     createTxnDataForOnline(trxData);
 
     MONEY_ADD_RESPONSE money_add_resp;
-    ISO8583_ERROR_CODES ret = process_money_add_transaction(&money_add_req, &money_add_resp);
+    memset(&money_add_resp, 0, sizeof(money_add_resp));
+    ISO8583_ERROR_CODES ret = TXN_REVERSAL_PENDING;
+    bool requestSent = false;
+
+    if (canSendToHost)
+    {
+        // Mark the reversal pending BEFORE sending, it is cleared only when a valid response is received
+        updateReversalStatusOnly(trxData.transactionId, STATUS_PENDING);
+
+        iso8583_clear_request_sent();
+        ret = process_money_add_transaction(&money_add_req, &money_add_resp);
+        requestSent = iso8583_was_request_sent();
+    }
+    else
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "Earlier reversal still pending, money add not sent to host");
+    }
 
     free(money_add_req.DE55_ICC_DATA.value);
+    free(money_add_req.DE63_FUND_TYPE.value);
 
     if (ret == TXN_SUCCESS)
     {
@@ -1012,14 +1208,20 @@ void performHostMoneyAdd(struct transactionData trxData, long batchCounter,
         logErrorEx(currentTrxType, lastPanDigit, "Host data failed with error code : %d", ret);
     }
 
-    doMoneyAddHostResponseInDb(money_add_resp, trxData.transactionId, ret);
+    updateHostRawResponse(trxData.transactionId, HOST_RAW_RESPONSE_TXN, money_add_resp.RAW_RESPONSE_HEX);
+    free(money_add_resp.RAW_RESPONSE_HEX);
+    money_add_resp.RAW_RESPONSE_HEX = NULL;
+
+    doMoneyAddHostResponseInDb(money_add_resp, trxData.transactionId, ret, requestSent);
+
+    unlockHost();
 }
 
 /**
  * Update the money add txn host response in db
  **/
 void doMoneyAddHostResponseInDb(MONEY_ADD_RESPONSE money_add_resp,
-                                const char *transactionId, int hostResult)
+                                const char *transactionId, int hostResult, bool requestSent)
 {
     TransactionTable trxTable = getTransactionTableData(transactionId);
     logDataEx(currentTrxType, lastPanDigit, "Transaction id received : %s", trxTable.transactionId);
@@ -1126,15 +1328,17 @@ void doMoneyAddHostResponseInDb(MONEY_ADD_RESPONSE money_add_resp,
         }
 
         memset(trxTable.reversalStatus, 0, sizeof(trxTable.reversalStatus));
-        if (hostResult == TXN_RECEIVE_FROM_HOST_FAILED ||
-            hostResult == TXN_RECEIVE_FROM_HOST_TIMEOUT)
+        if (requestSent)
         {
+            // Request reached the host but no valid response was obtained (timeout, connection
+            // dropped, unparsable response...). The host may have processed it, so reverse it.
+            logInfoEx(currentTrxType, lastPanDigit, "Request was sent but no valid response, reversal required");
             sprintf(trxTable.reversalStatus, STATUS_PENDING);
             isReversal = true;
         }
         else
         {
-            logInfoEx(currentTrxType, lastPanDigit, "Host failed with error, No Reversal required");
+            logInfoEx(currentTrxType, lastPanDigit, "Request never reached the host, No Reversal required");
         }
     }
 

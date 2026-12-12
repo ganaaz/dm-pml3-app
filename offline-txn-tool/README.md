@@ -77,7 +77,8 @@ Exit codes: `0` ok, `1` error, `2` bad input or config, `3` send finished with h
 - **Response code 00:** HostStatus is set to `Success`, HostError is cleared, and RRN, AuthCode and HostResultCode are stored.
 - **Any other response code:** the row stays `Pending`. RRN, AuthCode and HostResultCode are stored and HostErrorCategory is cleared.
 - **Connection, timeout or parse error:** the row stays `Pending`, HostRetry goes up by 1, and HostError gets the same text pml3app writes. On a timeout, HostErrorCategory is set to `Timeout`.
-- **DB structure:** never changed. The only write is the `UPDATE` from pml3app's `updateHostResponse()`.
+- **Raw host response:** whenever bytes come back from the host (even if the response is then rejected), they are stored as lowercase hex in `HostRawResponse`, like pml3app does. If nothing was received, the existing value is kept. A DB from an older pml3app that has no `HostRawResponse` column gets a warning at open, and the raw response is not stored.
+- **DB structure:** never changed. The only write is the `UPDATE` from pml3app's `updateHostResponse()`, plus `HostRawResponse` when the DB has that column.
 
 Differences from pml3app, all on the safe side:
 

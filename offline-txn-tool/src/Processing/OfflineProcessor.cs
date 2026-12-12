@@ -187,7 +187,9 @@ public sealed class OfflineProcessor
             }
             else
             {
-                if (_tool.LogIsoMessages) log.Debug("Response Received : {Hex}", Util.Hex.ToHex(response));
+                // Kept before parsing (as pml3app does) so it is stored even when the response is rejected.
+                trx.HostRawResponse = Util.Hex.ToHex(response);
+                if (_tool.LogIsoMessages) log.Debug("Response Received : {Hex}", trx.HostRawResponse);
                 if (commDetail != "") log.Warning(commDetail);
 
                 var parsed = IsoPackager.Parse(IsoDefinitions.SaleOffline, response, pack.PackedValues);

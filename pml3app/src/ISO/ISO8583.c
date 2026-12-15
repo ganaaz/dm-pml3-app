@@ -1213,8 +1213,13 @@ ISO8583_ERROR_CODES parse(unsigned char *response, int response_len, ISO8583_TXN
     return TXN_SUCCESS;
 }
 
-ISO8583_ERROR_CODES process_transaction(ISO8583_TXN_REQ_OBJECT *txn_obj, TRANSACTION txn, ISO8583_TXN_RESP_OBJECT **resp)
+ISO8583_ERROR_CODES process_transaction(ISO8583_TXN_REQ_OBJECT *txn_obj, TRANSACTION txn, ISO8583_TXN_RESP_OBJECT **resp, char **raw_response_hex)
 {
+    if (raw_response_hex)
+        *raw_response_hex = NULL;
+
+    iso8583_clear_request_sent();
+
     if (txn >= END_TRANSACTION)
     {
         logDataEx("L3-App", "ISO", "Invalid Transaction Type: %d", txn);
@@ -1245,6 +1250,10 @@ ISO8583_ERROR_CODES process_transaction(ISO8583_TXN_REQ_OBJECT *txn_obj, TRANSAC
             free(response);
         return ret;
     }
+
+    // Capture the raw host response before parsing, so it is available even if parse / MAC validation fails.
+    if (raw_response_hex && response && response_len > 0)
+        bytearray_to_hexstr(response, response_len, raw_response_hex);
 
     ret = parse(response, response_len, txn_obj, txn, resp);
     if (ret != TXN_SUCCESS)

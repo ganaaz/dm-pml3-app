@@ -16,8 +16,16 @@ typedef enum ERRORS
     TXN_PACK_VALIDATION_FAILED,
     TXN_PARSE_VALIDATION_FAILED,
     TXN_PACK_FAILED,
-    TXN_PARSE_FAILED
+    TXN_PARSE_FAILED,
+    TXN_REVERSAL_PENDING /* Not sent to host, an earlier reversal could not be pushed */
 } ISO8583_ERROR_CODES;
+
+/*  func : iso8583_clear_request_sent / iso8583_was_request_sent
+    description : Tracks (per thread) whether the last host exchange actually put request bytes on the wire.
+                  Used to decide if a failed transaction may have reached the host and needs a reversal.
+*/
+void iso8583_clear_request_sent(void);
+int iso8583_was_request_sent(void);
 
 typedef struct STATIC_DATA
 {
@@ -63,6 +71,7 @@ typedef struct OFFLINE_SALE_RESP
     char DE37_RRN[13];
     char DE38_AUTH_CODE[7];
     char DE39_RESPONSE_CODE[3];
+    char *RAW_RESPONSE_HEX; // Raw host response bytes as hex string (malloc'd, NULL if nothing received). Caller must free().
 } OFFLINE_SALE_RESPONSE;
 
 typedef struct BALANCE_UPDATE_REQ
@@ -86,6 +95,7 @@ typedef struct BALANCE_UPDATE_RESP
     char DE38_AUTH_CODE[7];
     char DE39_RESPONSE_CODE[3];
     VARIABLE_LENGTH_FIELD DE55_ICC_DATA;
+    char *RAW_RESPONSE_HEX; // Raw host response bytes as hex string (malloc'd, NULL if nothing received). Caller must free().
 } BALANCE_UPDATE_RESPONSE;
 
 typedef struct MONEY_ADD_REQ
@@ -110,6 +120,7 @@ typedef struct MONEY_ADD_RESP
     char DE38_AUTH_CODE[7];
     char DE39_RESPONSE_CODE[3];
     VARIABLE_LENGTH_FIELD DE55_ICC_DATA;
+    char *RAW_RESPONSE_HEX; // Raw host response bytes as hex string (malloc'd, NULL if nothing received). Caller must free().
 } MONEY_ADD_RESPONSE;
 
 typedef struct SERVICE_CREATE_REQ
@@ -133,6 +144,7 @@ typedef struct SERVICE_CREATE_RESP
     char DE38_AUTH_CODE[7];
     char DE39_RESPONSE_CODE[3];
     VARIABLE_LENGTH_FIELD DE55_ICC_DATA;
+    char *RAW_RESPONSE_HEX; // Raw host response bytes as hex string (malloc'd, NULL if nothing received). Caller must free().
 } SERVICE_CREATE_RESPONSE;
 
 typedef struct BALANCE_ENQUIRY_REQ
@@ -206,6 +218,7 @@ typedef struct REVERSAL_RESP
     char DE37_RRN[13];
     char DE38_AUTH_CODE[7];
     char DE39_RESPONSE_CODE[3];
+    char *RAW_RESPONSE_HEX; // Raw host response bytes as hex string (malloc'd, NULL if nothing received). Caller must free().
 } REVERSAL_RESPONSE;
 
 /*  func : initialize_static_data

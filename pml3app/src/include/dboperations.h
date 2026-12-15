@@ -247,6 +247,26 @@ char *fetchHostData(int maxRecords, enum fetch_mode fetchMode, bool isOnline);
 json_object *getJsonTxnData(TransactionTable trxData);
 
 /**
+ * Which raw host response column to update
+ **/
+enum host_raw_response_type
+{
+    HOST_RAW_RESPONSE_TXN = 0,  // Offline Sale / Balance Update / Money Add / Service Create -> HostRawResponse
+    HOST_RAW_RESPONSE_REVERSAL, // Reversal -> ReversalRawResponse
+};
+
+/**
+ * Store the raw host response (hex string) for a transaction.
+ * NULL / empty hex is ignored so the last received response is retained.
+ **/
+void updateHostRawResponse(const char *transactionId, enum host_raw_response_type type, const char *rawResponseHex);
+
+/**
+ * Add the raw host response columns of the current row (SELECT *) to the json object
+ **/
+void addRawResponseJson(json_object *jDataObject, sqlite3_stmt *statement);
+
+/**
  * Clear up the local store fetch keys
  **/
 char *clearFetchedData();

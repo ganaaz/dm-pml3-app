@@ -20,7 +20,7 @@ namespace Simulator
 {
     class Program
     {
-        private static DateTime releaseDate = new DateTime(2026, 11, 19);
+        private static DateTime releaseDate = new DateTime(2026, 12, 15);
         private static bool requestUser = true;
         public static string LocalIPForAirtel = "192.168.50.20";
         //public static string LocalIPForPayTM = "192.168.29.248";
@@ -48,13 +48,19 @@ namespace Simulator
         private static string fileLocalLocation = "";
         private static int purchaseCounter = 0;
 
+        // Repro: stale write_card applied to the next card
+        private static int writeDelayMs = 0;
+        private static bool writeDelayOneShot = true;
+        private static bool tagWriteAmount = false;
+        private static int writeSeq = 0;
+
         private static SerialPort serialPort;
 
         static void Main(string[] args)
         {
             Console.WriteLine("-------------------------------------------");
             Console.WriteLine("Datamatics Transit Gate Application for PML3");
-            Console.WriteLine("Version : 1.0.10");
+            Console.WriteLine("Version : 1.0.11");
             Console.WriteLine($"Release Date : {releaseDate.ToLongDateString()}");
             Console.WriteLine("-------------------------------------------");
 
@@ -479,6 +485,10 @@ namespace Simulator
                         }
                         break;
 
+                    case "102":
+                        ConfigureWriteDelay();
+                        break;
+
                     case "101":
                         if (ValidateConnect())
                         {
@@ -830,6 +840,7 @@ namespace Simulator
             Console.WriteLine("48. Test Wrong Data");
             Console.WriteLine("49. Get KSN");
             Console.WriteLine("50. Get Reversal Summary");
+            Console.WriteLine("102. Repro: Delay write_card");
             Console.WriteLine("101. Stop Search");
             Console.WriteLine("100. Reboot");
             Console.WriteLine("Q. Quit");
@@ -2368,6 +2379,21 @@ namespace Simulator
             }
         }
 
+        private static void ConfigureWriteDelay()
+        {
+            Console.WriteLine("Delay before sending write_card in ms (0 = off), current " + writeDelayMs + " : ");
+            int.TryParse(Console.ReadLine(), out writeDelayMs);
+
+            Console.WriteLine("Apply delay to the next write only (Y or N), default Y : ");
+            writeDelayOneShot = !string.Equals(Console.ReadLine()?.Trim(), "N", StringComparison.OrdinalIgnoreCase);
+
+            Console.WriteLine("Tag amounts, +1 paisa per write to trace them (Y or N), default Y : ");
+            tagWriteAmount = !string.Equals(Console.ReadLine()?.Trim(), "N", StringComparison.OrdinalIgnoreCase);
+
+            writeSeq = 0;
+            Console.WriteLine($"write_card delay {writeDelayMs} ms, one-shot {writeDelayOneShot}, tag amounts {tagWriteAmount}");
+        }
+
         private static void SendPurchaseAmount(string messageReceived)
         {
             if (sendAmountAtStart)
@@ -2384,10 +2410,19 @@ namespace Simulator
                 if (!isLoopMode)
                     isPurchase = false;
 
+                writeSeq++;
+                var seq = writeSeq;
+                var amount = purchaseAmount;
+                if (tagWriteAmount && long.TryParse(purchaseAmount, out var baseAmount))
+                {
+                    // +1 paisa per write so the L3 log shows which write_card landed on which card
+                    amount = (baseAmount + seq).ToString();
+                }
+
                 var command = new Command
                 {
                     Cmd = "write_card",
-                    Amount = purchaseAmount
+                    Amount = amount
                     //ServiceData = "0001"
                 };
 
@@ -2397,9 +2432,27 @@ namespace Simulator
                 }
 
                 var strData = JsonConvert.SerializeObject(command);
-                Console.WriteLine(strData);
-                //Thread.Sleep(500);
-                SendMessage(strData);
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] card_presented received, write #{seq} amount {amount}");
+
+                var delay = writeDelayMs;
+                if (delay > 0 && writeDelayOneShot)
+                    writeDelayMs = 0;
+
+                if (delay > 0)
+                {
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] REPRO: delaying write #{seq} by {delay} ms - remove the card now");
+                    Task.Run(async () =>
+                    {
+                        await Task.Delay(delay);
+                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] REPRO: sending delayed write #{seq} : {strData}");
+                        SendMessage(strData);
+                    });
+                }
+                else
+                {
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] sending write #{seq} : {strData}");
+                    SendMessage(strData);
+                }
                 //SendPurchaseMessage();
             }
         }

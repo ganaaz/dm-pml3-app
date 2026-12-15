@@ -84,6 +84,48 @@ char *getUpdatedBalance(struct tlv *tlv_outcome)
 }
 
 /**
+ * Log only. Compares the amount the card approved (9F02 in the outcome data record)
+ * with the amount the transaction is booked with, and warns when they differ.
+ **/
+static void warnOnAmountMismatch(struct tlv *tlv_outcome)
+{
+    uint8_t buffer[1024];
+    size_t buffer_len = sizeof(buffer);
+
+    struct tlv *tlv_record = tlv_find(tlv_get_child(tlv_outcome), FEIG_ID_OUTCOME_DATA_RECORD);
+    if (NULL == tlv_record || TLV_RC_OK != tlv_encode_value(tlv_record, buffer, &buffer_len))
+        return;
+
+    struct tlv *tlv_data_record = NULL;
+    if (TLV_RC_OK != tlv_parse(buffer, buffer_len, &tlv_data_record))
+        return;
+
+    uint8_t amount_bcd[6] = {0};
+    size_t amount_len = sizeof(amount_bcd);
+    struct tlv *tlv_amount = tlv_find(tlv_data_record, EMV_ID_AMOUNT_AUTHORIZED);
+    int found = (NULL != tlv_amount &&
+                 TLV_RC_OK == tlv_encode_value(tlv_amount, amount_bcd, &amount_len) &&
+                 amount_len == sizeof(amount_bcd));
+    tlv_free(tlv_data_record);
+
+    if (!found)
+        return;
+
+    uint64_t cardAmount = 0;
+    for (size_t i = 0; i < sizeof(amount_bcd); i++)
+        cardAmount = cardAmount * 100 + ((amount_bcd[i] >> 4) * 10) + (amount_bcd[i] & 0x0F);
+
+    if (cardAmount != currentTxnData.amount)
+    {
+        logWarnEx(currentTrxType, lastPanDigit,
+                  "AMOUNT MISMATCH: card approved %llu.%02llu but transaction amount is %llu.%02llu, transaction id : %s",
+                  (unsigned long long)(cardAmount / 100), (unsigned long long)(cardAmount % 100),
+                  (unsigned long long)(currentTxnData.amount / 100), (unsigned long long)(currentTxnData.amount % 100),
+                  currentTxnData.transactionId);
+    }
+}
+
+/**
  * Handle the transaction completion message
  **/
 void handleTransactionCompletion(const void *outcome, size_t outcomeLen)
@@ -179,6 +221,12 @@ void handleTransactionCompletion(const void *outcome, size_t outcomeLen)
 
     const char *outcomeStatus = getOutcomeStatus(tlv_outcome);
     logDataEx(currentTrxType, lastPanDigit, "OUTCOME STATUS : %s", outcomeStatus);
+
+    // Log only: warn when an approved purchase was approved by the card for a different amount
+    if (currentTxnData.trxTypeBin == 0x00 && strcmp(outcomeStatus, STATUS_APPROVED) == 0)
+    {
+        warnOnAmountMismatch(tlv_outcome);
+    }
 
     tlv_free(tlv_obj);
     tlv_free(tlv_outcome);
@@ -417,9 +465,9 @@ void handleSecondTapNotPresented()
         if (strcmp(currentTxnData.txnStatus, STATUS_FAILURE) == 0 &&
             strcmp(currentTxnData.hostResponseCode, "00") == 0)
         {
-            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but card failed, so generating reversal with code : %s", REVERSAL_CODE_E2);
+            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but no card, so generating reversal with code : %s", REVERSAL_CODE_E2);
             updateReversalStatusOnly(currentTxnData.transactionId, STATUS_PENDING);
-            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but card failed, so generating reversal");
+            logInfoEx(currentTrxType, lastPanDigit, "Host is success, but no card, so generating reversal");
             performReversal(currentTxnData.transactionId, false, "E2");
         }
     }

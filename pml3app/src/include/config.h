@@ -113,6 +113,8 @@ struct applicationConfig
     int abtDataRetentionPeriodInDays;
     char abtCleanupTimeHHMM[50];
     int abtHostPushBatchCount;
+    int onlineTxnsExpiry;  // Days to keep acknowledged online txns in the archive db (0 = delete on ack)
+    int offlineTxnsExpiry; // Days to keep acknowledged offline txns in the archive db (0 = delete on ack)
     bool useAirtelHost;
     char airtelHostIP[100];
     int airtelHostPort;

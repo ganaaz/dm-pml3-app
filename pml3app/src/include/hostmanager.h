@@ -39,7 +39,7 @@ void performHostBalanceUpdate(struct transactionData trxData, long batchCounter,
                               uint8_t *response, size_t *response_len);
 
 void doBalanceUpdateHostResponseInDb(BALANCE_UPDATE_RESPONSE bal_update_resp,
-                                     const char *transactionId, int hostResult);
+                                     const char *transactionId, int hostResult, bool requestSent);
 
 void performHostServiceCreate(struct transactionData trxData, long batchCounter,
                               uint8_t *response, size_t *response_len);
@@ -54,9 +54,20 @@ void performHostMoneyAdd(struct transactionData trxData, long batchCounter,
  * Update the money add txn host response in db
  **/
 void doMoneyAddHostResponseInDb(MONEY_ADD_RESPONSE money_add_resp,
-                                const char *transactionId, int hostResult);
+                                const char *transactionId, int hostResult, bool requestSent);
 
 void performReversal(const char *transactionId, bool isTimeOut, const char *responseCode);
+
+/**
+ * Push every pending reversal to the host (blocking).
+ * Returns true when no reversal is pending anymore.
+ **/
+bool pushPendingReversals();
+
+/**
+ * Ask the reversal thread to run now instead of waiting for its interval (non blocking)
+ **/
+void requestImmediateReversal();
 
 ///// old codes
 

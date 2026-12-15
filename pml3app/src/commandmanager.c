@@ -18,6 +18,7 @@
 #include "include/commonutil.h"
 #include "include/config.h"
 #include "include/commandmanager.h"
+#include "include/serialmanager.h"
 #include "include/hostmanager.h"
 #include "include/feigtransaction.h"
 #include "include/keymanager.h"
@@ -39,11 +40,24 @@ extern int IS_SERIAL_CONNECTED;
 extern _Atomic enum device_status DEVICE_STATUS;
 extern char currentTrxType[100];
 extern volatile __sig_atomic_t reboot_requested;
+extern pthread_mutex_t lockFeigTrx;
 
+/**
+ * Serializes search card handling. Commands arrive on both the socket and the serial thread,
+ * so without this two search cards could both pass the status checks before the transaction
+ * thread moves to AWAIT_CARD and the second would overwrite the first one's appData.
+ **/
+static pthread_mutex_t searchCardLock = PTHREAD_MUTEX_INITIALIZER;
+
+// Write card state, shared with the transaction thread. Guarded by doLock() / doUnLock().
 int isWriteCardCommand = 0;
-int isServiceDataAvailable = 0;
+int isAwaitingWriteCard = 0;     // set only while a card is waiting for its write_card
+int writeCardHasServiceData = 0; // service data flag captured with the write_card
 char writeCardAmount[13];
 char writeCardServiceData[193];
+
+// Parsed per message by the socket thread
+int isServiceDataAvailable = 0;
 
 int isGateOpenAvailable = 0;
 bool gateOpenStatus;
@@ -203,10 +217,10 @@ char *handleClientFetchMessage(const char *data)
  **/
 char *handleClientMessage(const char *data)
 {
-    doLock();
-    isWriteCardCommand = 0;
+    // A pending write_card is no longer cleared by every message: the transaction thread
+    // clears it when a card starts waiting (beginWriteCardWait), which is what keeps a
+    // late write_card from reaching the next card.
     isServiceDataAvailable = 0;
-    doUnLock();
 
     struct message reqMessage = parseMessage(data);
 
@@ -482,7 +496,25 @@ char *handleClientMessage(const char *data)
             return buildResponseMessage(STATUS_DEVICE_OFFLINE, 0);
         }
 
-        return handleSearchCard(reqMessage);
+        // Check and claim atomically: the status only moves to AWAIT_CARD when the transaction
+        // thread picks the request up, so in between, the status checks above still see READY.
+        // canRunTransaction is already true in that window, so reject based on it.
+        pthread_mutex_lock(&searchCardLock);
+
+        pthread_mutex_lock(&lockFeigTrx);
+        bool alreadyRequested = canRunTransaction;
+        pthread_mutex_unlock(&lockFeigTrx);
+
+        if (alreadyRequested)
+        {
+            pthread_mutex_unlock(&searchCardLock);
+            logWarnEx("Command", "", "Search card rejected, a transaction is already requested / ongoing (%s)", appData.trxType);
+            return buildResponseMessage(STATUS_ERROR, ERR_ONGOING_TRANSACTION);
+        }
+
+        char *searchCardResponse = handleSearchCard(reqMessage);
+        pthread_mutex_unlock(&searchCardLock);
+        return searchCardResponse;
     }
 
     if (strcmp(reqMessage.cmd, COMMAND_WRITE_CARD) == 0)
@@ -500,27 +532,34 @@ char *handleClientMessage(const char *data)
             logDataEx("L3-App", "Command", "There is no card presented, so nothing to write");
             return buildResponseMessage(STATUS_ERROR, ERR_CARD_NOT_PRESENTED);
         }
-        safe_strcpy(writeCardAmount, sizeof(writeCardAmount), reqMessage.wCard.amount);
         toUpper(reqMessage.wCard.serviceData);
 
         logDataEx("L3-App", "Command", "Service data available : %d", isServiceDataAvailable);
         logDataEx("L3-App", "Command", "Service data value : %s", reqMessage.wCard.serviceData);
 
-        if (isServiceDataAvailable == 1)
-        {
-            safe_strcpy(writeCardServiceData, sizeof(writeCardServiceData), reqMessage.wCard.serviceData);
-            logDataEx("L3-App", "Command", "Service data available : %s", writeCardServiceData);
-        }
-        else
-        {
-            logDataEx("L3-App", "Command", "No Service data available");
-        }
-
-        logInfoEx("Command", "", "Write card message received with amount %s, will be processed by transaction.", writeCardAmount);
-
         doLock();
+        if (isAwaitingWriteCard == 0)
+        {
+            doUnLock();
+            logWarnEx("Command", "", "Write card with amount %s received but no card is waiting for it, rejecting", reqMessage.wCard.amount);
+            return buildResponseMessage(STATUS_ERROR, ERR_CARD_NOT_PRESENTED);
+        }
+
+        safe_strcpy(writeCardAmount, sizeof(writeCardAmount), reqMessage.wCard.amount);
+        writeCardHasServiceData = isServiceDataAvailable;
+        if (isServiceDataAvailable == 1)
+            safe_strcpy(writeCardServiceData, sizeof(writeCardServiceData), reqMessage.wCard.serviceData);
+        else
+            writeCardServiceData[0] = '\0';
         isWriteCardCommand = 1;
         doUnLock();
+
+        if (writeCardHasServiceData == 1)
+            logDataEx("L3-App", "Command", "Service data available : %s", reqMessage.wCard.serviceData);
+        else
+            logDataEx("L3-App", "Command", "No Service data available");
+
+        logInfoEx("Command", "", "Write card message received with amount %s, will be processed by transaction.", reqMessage.wCard.amount);
         return "";
     }
 
@@ -559,17 +598,21 @@ char *handleClientMessage(const char *data)
  **/
 void stopCardSearch()
 {
+    // Check and change the state atomically. The transaction thread sets the
+    // status to Ready under the same lock when it finishes; without the lock
+    // we could overwrite that Ready with Stopping Search and stay stuck.
+    pthread_mutex_lock(&lockFeigTrx);
     if (appData.status != APP_STATUS_AWAIT_CARD)
     {
         logDataEx("L3-App", "Command", "Not in awaiting mode, nothing to stop");
+        pthread_mutex_unlock(&lockFeigTrx);
         return;
     }
 
     logInfoEx("Command", "", "Going to stop the transaction in search thread");
     changeAppState(APP_STATUS_STOPPING_SEARCH);
-    doLock();
     canRunTransaction = false;
-    doUnLock();
+    pthread_mutex_unlock(&lockFeigTrx);
 }
 
 /**
@@ -661,7 +704,8 @@ char *handleSearchCard(struct message reqMessage)
         {
             logInfoEx("Command", "", "There is a pending reversal, trying to send to host");
             logInfoEx("Command", "", "Transaction id for reversal : %s", transactionId);
-            // performReversal(transactionId, true, "E2");
+            // Do not block the command thread on the host, let the reversal thread push it right away
+            requestImmediateReversal();
             return buildResponseMessage(STATUS_REVERSAL_PENDING, 0);
         }
 
@@ -718,7 +762,8 @@ char *handleSearchCard(struct message reqMessage)
         {
             logInfoEx("Command", "", "There is a pending reversal, trying to send to host");
             logInfoEx("Command", "", "Transaction id for reversal : %s", transactionId);
-            // performReversal(transactionId, true, "E2");
+            // Do not block the command thread on the host, let the reversal thread push it right away
+            requestImmediateReversal();
             return buildResponseMessage(STATUS_REVERSAL_PENDING, 0);
         }
         logInfoEx("Command", "", "There are no pending reversal, going for balance update");
@@ -732,7 +777,8 @@ char *handleSearchCard(struct message reqMessage)
         {
             logInfoEx("Command", "", "There is a pending reversal, trying to send to host");
             logInfoEx("Command", "", "Transaction id for reversal : %s", transactionId);
-            // performReversal(transactionId, true, "E2");
+            // Do not block the command thread on the host, let the reversal thread push it right away
+            requestImmediateReversal();
             return buildResponseMessage(STATUS_REVERSAL_PENDING, 0);
         }
 
@@ -745,9 +791,9 @@ char *handleSearchCard(struct message reqMessage)
     logDataEx("L3-App", "Command", "Transaction Type to be processed : %02x", appData.trxTypeBin);
 
     logDataEx("L3-App", "Command", "Setting the variable for the thread to run the transaction");
-    doLock();
+    pthread_mutex_lock(&lockFeigTrx); // same lock the transaction thread reads it with
     canRunTransaction = true;
-    doUnLock();
+    pthread_mutex_unlock(&lockFeigTrx);
     return "";
 }
 
@@ -1173,6 +1219,22 @@ int performReboot()
 }
 
 /**
+ * Send a status message (e.g. STATUS_REVERSAL_PENDING) to the client socket and serial port
+ **/
+void sendStatusMessageToClient(const char *status)
+{
+    char *response = buildResponseMessage(status, 0);
+    send(CLIENT_SOCKET, response, strlen(response), 0);
+
+    if (IS_SERIAL_CONNECTED == 1)
+    {
+        serialWrite(response, strlen(response));
+    }
+
+    free(response);
+}
+
+/**
  * Change the app state and send the message to client
  **/
 void changeAppState(enum app_status status)
@@ -1196,7 +1258,7 @@ void changeAppState(enum app_status status)
     if (IS_SERIAL_CONNECTED == 1)
     {
         logInfoEx("Command", "", "Writing status to serial port.");
-        write(SERIAL_PORT, response, strlen(response));
+        serialWrite(response, strlen(response));
     }
     else
     {
@@ -1204,4 +1266,57 @@ void changeAppState(enum app_status status)
     }
 
     free(response);
+}
+
+/**
+ * Called by the transaction thread just before "card presented" is sent for a card
+ * that will wait for write_card. Drops any write_card left over from an earlier card
+ * and starts accepting write_card for this card.
+ **/
+void beginWriteCardWait(void)
+{
+    doLock();
+    if (isWriteCardCommand == 1)
+        logWarnEx("Command", "", "Discarding a stale write card with amount %s", writeCardAmount);
+    isWriteCardCommand = 0;
+    writeCardHasServiceData = 0;
+    writeCardAmount[0] = '\0';
+    writeCardServiceData[0] = '\0';
+    isAwaitingWriteCard = 1;
+    doUnLock();
+}
+
+/**
+ * Called by the transaction thread when the card stops waiting for write_card
+ * (write taken, timeout, decline or end of transaction). Any write_card after this is rejected.
+ **/
+void endWriteCardWait(void)
+{
+    doLock();
+    isAwaitingWriteCard = 0;
+    isWriteCardCommand = 0;
+    doUnLock();
+}
+
+/**
+ * Takes the pending write_card, if any, and ends the wait.
+ * Returns 1 when a write_card was taken, 0 otherwise.
+ **/
+int takeWriteCardCommand(char *amount, size_t amountSize,
+                         char *serviceData, size_t serviceDataSize,
+                         int *hasServiceData)
+{
+    int taken = 0;
+    doLock();
+    if (isWriteCardCommand == 1)
+    {
+        safe_strcpy(amount, amountSize, writeCardAmount);
+        safe_strcpy(serviceData, serviceDataSize, writeCardServiceData);
+        *hasServiceData = writeCardHasServiceData;
+        isWriteCardCommand = 0;
+        isAwaitingWriteCard = 0;
+        taken = 1;
+    }
+    doUnLock();
+    return taken;
 }

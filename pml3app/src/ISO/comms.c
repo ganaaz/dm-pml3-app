@@ -14,6 +14,19 @@
 #include "utils.h"
 #include "../include/logutil.h"
 
+/* Set once any request byte has been handed to the socket for the current exchange (per thread) */
+static __thread int request_sent_flag = 0;
+
+void iso8583_clear_request_sent(void)
+{
+    request_sent_flag = 0;
+}
+
+int iso8583_was_request_sent(void)
+{
+    return request_sent_flag;
+}
+
 ISO8583_ERROR_CODES clean_socket(int soc_fd, int event_fd)
 {
     if (shutdown(soc_fd, SHUT_RDWR) < 0)
@@ -112,6 +125,11 @@ ISO8583_ERROR_CODES send_to_host(int soc_fd, const unsigned char *request, int r
         return TXN_SEND_TO_HOST_FAILED;
     }
     int bytes_sent = send(soc_fd, request, request_len, 0);
+    if (bytes_sent > 0)
+    {
+        // Even a partial send may have reached the host, so treat it as sent for reversal purposes
+        request_sent_flag = 1;
+    }
     if (bytes_sent < 0 || bytes_sent != request_len)
     {
         logDataEx("L3-App", "Comms", "Send Failed, Bytes Send %d, meg_len %d, errno: %d (%s)", bytes_sent, request_len, errno, strerror(errno));
@@ -159,9 +177,11 @@ ISO8583_ERROR_CODES receive_from_host(unsigned char **outbuf, int *outbuf_len, i
             if (NULL != receive_buf)
             {
                 int bytes_received = recv(events[i].data.fd, receive_buf, receive_len, 0);
-                if (bytes_received == -1)
+                if (bytes_received <= 0)
                 {
-                    logDataEx("L3-App", "Comms", "NULL Receive Buffer");
+                    // 0 means the host closed the connection without sending a response
+                    logDataEx("L3-App", "Comms", "Receive failed, bytes received : %d, errno: %d (%s)",
+                              bytes_received, errno, strerror(errno));
                     if (receive_buf)
                         free(receive_buf);
                     clean_socket(soc_fd, epfd);
@@ -224,6 +244,7 @@ ISO8583_ERROR_CODES process_with_host(const char *address, int port, int timeout
     ret = send_to_host(soc_fd, request, request_len);
     if (ret != TXN_SUCCESS)
     {
+        clean_socket(soc_fd, epfd);
         return ret;
     }
 
@@ -231,7 +252,14 @@ ISO8583_ERROR_CODES process_with_host(const char *address, int port, int timeout
 
     logDataEx("L3-App", "Comms", "Waiting for response\n");
 
-    ret = receive_from_host(response, response_len, soc_fd, epfd, timeout_sec - (t2.tv_sec - t1.tv_sec), 1);
+    // A negative value would make epoll_wait block forever, so always wait at least 1 second
+    int remaining_sec = timeout_sec - (int)(t2.tv_sec - t1.tv_sec);
+    if (remaining_sec < 1)
+    {
+        remaining_sec = 1;
+    }
+
+    ret = receive_from_host(response, response_len, soc_fd, epfd, remaining_sec, 1);
     logDataEx("L3-App", "Comms", "Response : %d\n", ret);
     if (ret != TXN_SUCCESS)
     {

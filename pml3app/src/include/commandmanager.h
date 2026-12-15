@@ -171,9 +171,25 @@ int performReboot();
 void changeAppState(enum app_status status);
 
 /**
+ * Send a status message (e.g. STATUS_REVERSAL_PENDING) to the client socket and serial port
+ **/
+void sendStatusMessageToClient(const char *status);
+
+/**
  * To handle message for fetch commands
  */
 char *handleClientFetchMessage(const char *data);
+
+/**
+ * Write card hand-off between the socket thread and the transaction thread.
+ * A write_card is accepted only while a card is waiting for it, so a late
+ * write_card can never be applied to the next card.
+ **/
+void beginWriteCardWait(void);
+void endWriteCardWait(void);
+int takeWriteCardCommand(char *amount, size_t amountSize,
+                         char *serviceData, size_t serviceDataSize,
+                         int *hasServiceData);
 
 /**
  * To check whether its a valid txn mode

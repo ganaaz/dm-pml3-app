@@ -17,7 +17,8 @@ public sealed class DbSummary
 }
 
 /// <summary>
-/// All DB access. The schema is never changed: only SELECTs and the same UPDATE pml3app updateHostResponse() runs.
+/// All DB access. The schema is never changed: only SELECTs and the same UPDATE pml3app updateHostResponse() runs
+/// (plus HostRawResponse when the DB already has that column).
 /// </summary>
 public sealed class TransactionRepository : IDisposable
 {
@@ -35,6 +36,9 @@ public sealed class TransactionRepository : IDisposable
     public string Path { get; }
     public HashSet<string> Columns { get; }
     public List<string> MissingOptional { get; } = new();
+
+    /// <summary>True when the DB has the HostRawResponse column (added by newer pml3app builds).</summary>
+    public bool HasHostRawResponse => Columns.Contains("HostRawResponse");
 
     private TransactionRepository(string path, SqliteConnection conn, HashSet<string> columns)
     {
@@ -166,14 +170,19 @@ public sealed class TransactionRepository : IDisposable
 
     /// <summary>
     /// Same columns as pml3app updateHostResponse(). UpdateAmount and ReversalStatus are written back unchanged by
-    /// pml3app, so they are not touched here.
+    /// pml3app, so they are not touched here. HostRawResponse is written in the same statement (as pml3app
+    /// updateHostRawResponse() does) when the column exists and a response was received; otherwise it is left as it is.
     /// </summary>
     public int UpdateHostResponse(TransactionRow t)
     {
+        bool writeRaw = HasHostRawResponse && !string.IsNullOrEmpty(t.HostRawResponse);
         using var cmd = _conn.CreateCommand();
         cmd.CommandText =
             "UPDATE Transactions SET RRN = $rrn, AuthCode = $auth, HostResultCode = $rc, HostStatus = $hs, " +
-            "HostError = $he, HostRetry = $retry, HostErrorCategory = $cat WHERE TransactionId = $id";
+            "HostError = $he, HostRetry = $retry, HostErrorCategory = $cat" +
+            (writeRaw ? ", HostRawResponse = $raw" : "") +
+            " WHERE TransactionId = $id";
+        if (writeRaw) cmd.Parameters.AddWithValue("$raw", t.HostRawResponse);
         cmd.Parameters.AddWithValue("$rrn", t.Rrn);
         cmd.Parameters.AddWithValue("$auth", t.AuthCode);
         cmd.Parameters.AddWithValue("$rc", t.HostResultCode);

@@ -104,6 +104,14 @@ void *processTransaction(void *arg)
         pthread_mutex_lock(&lockFeigTrx);
         canRun = canRunTransaction;
         devStatus = DEVICE_STATUS;
+        // Safety net: no transaction is running, so a lingering
+        // "Stopping Search" status must be cleared, otherwise all
+        // further commands are rejected with "stopping, wait".
+        if (canRun == false && appData.status == APP_STATUS_STOPPING_SEARCH)
+        {
+            logInfo("Search thread idle while in stopping state, resetting to Ready");
+            changeAppState(APP_STATUS_READY);
+        }
         pthread_mutex_unlock(&lockFeigTrx);
 
         // If there is no request to run then dont run anything
@@ -119,12 +127,33 @@ void *processTransaction(void *arg)
             continue;
         }
 
+        // For online transactions that can leave a reversal behind, make sure no earlier reversal is
+        // pending before waiting for the next card. This matters in loop mode, where the search card
+        // check is done only once for the whole loop. Done here (before the tap) to keep the card time short.
+        if (strcmp(appData.trxType, TRXTYPE_BALANCE_UPDATE) == 0 ||
+            strcmp(appData.trxType, TRXTYPE_MONEY_ADD) == 0 ||
+            strcmp(appData.trxType, TRXTYPE_SERVICE_CREATE) == 0)
+        {
+            if (pushPendingReversals() == false)
+            {
+                logWarnEx(currentTrxType, lastPanDigit, "Reversal still pending, not starting the next %s", appData.trxType);
+                pthread_mutex_lock(&lockFeigTrx);
+                canRunTransaction = false;
+                sendStatusMessageToClient(STATUS_REVERSAL_PENDING);
+                changeAppState(APP_STATUS_READY);
+                displayLight(LED_ST_APP_STARTED);
+                pthread_mutex_unlock(&lockFeigTrx);
+                continue;
+            }
+        }
+
         logInfoEx(currentTrxType, lastPanDigit, "Going to run the transaction");
         displayLight(LED_ST_AWAITING_CARD_SUCCESS);
 
         amount_authorized_bin = appData.amountAuthorizedBin;
         changeAppState(APP_STATUS_AWAIT_CARD);
         resetTransactionData();
+        endWriteCardWait(); // no card is waiting for write_card at the start of a transaction
         isWaitingForFirstEvent = true;
 
         updateServiceType(appData.trxTypeBin, appData.currencyCode,
@@ -348,6 +377,9 @@ int callBackFinalOutcome(struct fetpf *client, const void *outcome,
     (void)online_response_len;
     (void)out_data;
     logDataEx(currentTrxType, lastPanDigit, "%s() called this time", __func__);
+
+    // The transaction is over, no card is waiting for write_card any more
+    endWriteCardWait();
 
     processOutcome(outcome, outcome_len);
 
@@ -591,15 +623,18 @@ int callBackDataExchange(struct fetpf *client,
     // Rupay kernel
     if (kid[0] == 0x0D)
     {
-        if (currentTxnData.cardPresentedSent && isSecondTap == false)
+        bool isRepeatedCard = (currentTxnData.cardPresentedSent && isSecondTap == false);
+        if (isRepeatedCard)
         {
-            logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, DECLINING IT");
-            return EMVCO_RC_FAIL;
+            // Do not return EMVCO_RC_FAIL here: the kernel would only skip the service and
+            // approve a plain payment. The service handlers decline it through the kernel.
+            logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, card is tapped again in the same transaction, it will be declined");
         }
 
         currentTxnData.isRupayTxn = true;
         logDataEx(currentTrxType, lastPanDigit, "Rupay card detected");
-        currentTxnData = updateTransactionDateTime(currentTxnData);
+        if (!isRepeatedCard)
+            currentTxnData = updateTransactionDateTime(currentTxnData);
         int rc = handleDataExchange(client, request, request_len, reply, reply_len);
         long long endEvent = getCurrentSeconds();
         if (appConfig.isTimingEnabled)
@@ -890,6 +925,22 @@ void callBacktrack2(struct fetpf *client, const void *track2Tlv, size_t track_le
     byteToHex(dataBuffer, dataBufferLen, track2Data);
     logDataEx(currentTrxType, lastPanDigit, "Track 2 Parsed and received : %s", track2Data);
     tlv_free(tlv_track2_outcome);
+
+    // Log only: warn when the card that finished the transaction is not the card that was presented
+    if (currentTxnData.isRupayTxn && currentTxnData.plainPan[0] != '\0')
+    {
+        size_t presentedLen = strcspn(currentTxnData.plainPan, "Ff");
+        size_t track2PanLen = strcspn(track2Data, "Dd=");
+        if (presentedLen != track2PanLen ||
+            strncmp(currentTxnData.plainPan, track2Data, presentedLen) != 0)
+        {
+            const char *presentedLast4 = presentedLen >= 4 ? currentTxnData.plainPan + presentedLen - 4 : currentTxnData.plainPan;
+            const char *track2Last4 = track2PanLen >= 4 ? track2Data + track2PanLen - 4 : track2Data;
+            logWarnEx(currentTrxType, lastPanDigit,
+                      "CARD MISMATCH: card in field ends with %.4s, card presented ends with %.4s, transaction id : %s",
+                      track2Last4, presentedLast4, currentTxnData.transactionId);
+        }
+    }
 
     if (strcmp(currentTxnData.trxType, TRXTYPE_BALANCE_UPDATE) == 0 ||
         strcmp(currentTxnData.trxType, TRXTYPE_SERVICE_CREATE) == 0 ||

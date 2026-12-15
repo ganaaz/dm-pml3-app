@@ -289,6 +289,10 @@ ISO8583_ERROR_CODES construct_transaction_response_object_for_service_create(SER
 
 ISO8583_ERROR_CODES process_service_create_transaction(SERVICE_CREATE_REQUEST *txn_obj, SERVICE_CREATE_RESPONSE *resp)
 {
+    if (resp == NULL)
+        return TXN_FAILED;
+    memset(resp, 0x00, sizeof(SERVICE_CREATE_RESPONSE));
+
     if (txn_obj == NULL)
     {
         logDataEx(currentTrxType, lastPanDigit, "NULL SERVICE_CREATE_REQUEST Object Passed");
@@ -298,7 +302,6 @@ ISO8583_ERROR_CODES process_service_create_transaction(SERVICE_CREATE_REQUEST *t
     ISO8583_ERROR_CODES ret = TXN_SUCCESS;
     ISO8583_TXN_REQ_OBJECT *req_txn_obj = get_transaction_object();
 
-    memset(resp, 0x00, sizeof(SERVICE_CREATE_RESPONSE));
 
     ret = construct_transaction_request_object_for_service_create(req_txn_obj, txn_obj);
     if (ret != TXN_SUCCESS)
@@ -312,7 +315,7 @@ ISO8583_ERROR_CODES process_service_create_transaction(SERVICE_CREATE_REQUEST *t
     }
 
     ISO8583_TXN_RESP_OBJECT *resp_txn_obj = NULL;
-    ret = process_transaction(req_txn_obj, SERVICE_CREATE, &resp_txn_obj);
+    ret = process_transaction(req_txn_obj, SERVICE_CREATE, &resp_txn_obj, &resp->RAW_RESPONSE_HEX);
     if (ret != TXN_SUCCESS || resp_txn_obj == NULL)
     {
         if (req_txn_obj)

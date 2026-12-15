@@ -17,33 +17,50 @@
 #include "include/commandmanager.h"
 #include "include/appcodes.h"
 #include <sys/select.h>
+#include <pthread.h>
 
 #define COMMAND_DOWNLOAD_FILE_WITH_QUOTE "\"download_file\""
 
-int SERIAL_PORT;
+#define SERIAL_DEVICE "/dev/ttyGS0"
+#define SERIAL_REOPEN_DELAY_SEC 2       // Wait between attempts to (re)open the port
+#define SERIAL_WRITE_TIMEOUT_MS 3000    // Max time a single write may wait for the host to drain
+#define SERIAL_OPEN_FAIL_LOG_EVERY 30   // Log open failures only every N attempts (~1 min)
+
+int SERIAL_PORT = -1;
 int IS_SERIAL_CONNECTED;
 extern volatile __sig_atomic_t shutdown_requested;
 
-void *createAndListenForUSB()
-{
-    logInfoEx("Serial", "", "Going to create serial listener");
+// Guards SERIAL_PORT open/close and every write, so the listener thread and the
+// transaction/status threads never write to a port that is being closed or reopened.
+static pthread_mutex_t serialMutex = PTHREAD_MUTEX_INITIALIZER;
 
-    SERIAL_PORT = open("/dev/ttyGS0", O_RDWR);
-    if (SERIAL_PORT < 0)
+// Set by a writer when the port reports a hard error (e.g. EIO after the USB host went away),
+// so the listener thread reopens the port.
+static volatile int serialReopenRequested = 0;
+
+/**
+ * Open and configure the USB gadget serial port. Returns the fd or -1.
+ * The port is non-blocking so a host that is not reading can never hang a write.
+ */
+static int openSerialPort(bool logFailure)
+{
+    int fd = open(SERIAL_DEVICE, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0)
     {
-        logErrorEx("L3-App", "Serial", "Failed to open serial port: %s", strerror(errno));
-        return NULL;
+        if (logFailure)
+        {
+            logErrorEx("L3-App", "Serial", "Failed to open serial port: %s", strerror(errno));
+        }
+        return -1;
     }
 
     struct termios tty;
-    if (tcgetattr(SERIAL_PORT, &tty) != 0)
+    if (tcgetattr(fd, &tty) != 0)
     {
         logErrorEx("L3-App", "Serial", "Error %i from tcgetattr: %s", errno, strerror(errno));
-        close(SERIAL_PORT);
-        return NULL;
+        close(fd);
+        return -1;
     }
-
-    logInfoEx("Serial", "", "Serial port attr get done");
 
     tty.c_cflag &= ~PARENB;
     tty.c_cflag &= ~CSTOPB;
@@ -69,122 +86,278 @@ void *createAndListenForUSB()
     cfsetispeed(&tty, B57600);
     cfsetospeed(&tty, B57600);
 
-    if (tcsetattr(SERIAL_PORT, TCSANOW, &tty) != 0)
+    if (tcsetattr(fd, TCSANOW, &tty) != 0)
     {
         logErrorEx("L3-App", "Serial", "Error %i from tcsetattr: %s", errno, strerror(errno));
-        close(SERIAL_PORT);
-        return NULL;
+        close(fd);
+        return -1;
     }
 
-    char readBuffer[1024 * 5];
+    // Drop anything left over from a previous connection
+    tcflush(fd, TCIOFLUSH);
+    return fd;
+}
 
-    while (1)
+/**
+ * Close the serial port and mark it disconnected. Safe to call from the listener thread only.
+ */
+static void closeSerialPort(const char *reason)
+{
+    pthread_mutex_lock(&serialMutex);
+    if (SERIAL_PORT >= 0)
     {
-        // --- Shutdown check ---
-        if (shutdown_requested)
+        logErrorEx("L3-App", "Serial", "Closing serial port: %s", reason);
+        close(SERIAL_PORT);
+    }
+    SERIAL_PORT = -1;
+    IS_SERIAL_CONNECTED = 0;
+    serialReopenRequested = 0;
+    pthread_mutex_unlock(&serialMutex);
+}
+
+/**
+ * Sleep up to the given seconds, returning early when shutdown is requested.
+ */
+static void serialSleep(int seconds)
+{
+    for (int i = 0; i < seconds * 10 && !shutdown_requested; i++)
+    {
+        usleep(100 * 1000);
+    }
+}
+
+/**
+ * Write to the serial port without ever blocking indefinitely.
+ * Returns the number of bytes written, or -1 if the port is not connected / the write failed.
+ */
+int serialWrite(const char *data, size_t len)
+{
+    if (data == NULL || len == 0)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&serialMutex);
+
+    if (SERIAL_PORT < 0 || IS_SERIAL_CONNECTED != 1)
+    {
+        pthread_mutex_unlock(&serialMutex);
+        logDataEx("L3-App", "Serial", "Serial port not connected, not writing anything");
+        return -1;
+    }
+
+    size_t written = 0;
+    int waitedMs = 0;
+    while (written < len)
+    {
+        ssize_t n = write(SERIAL_PORT, data + written, len - written);
+        if (n > 0)
         {
-            logErrorEx("L3-App", "Serial", "Shutdown requested, exiting USB serial listener");
-            break;
+            written += (size_t)n;
+            continue;
         }
 
-        // Wait up to 1 second for data to be available on the serial port
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(SERIAL_PORT, &readfds);
-        struct timeval timeout = {1, 0}; // 1 second
-
-        int activity = select(SERIAL_PORT + 1, &readfds, NULL, NULL, &timeout);
-        if (activity < 0)
+        if (n < 0 && errno == EINTR)
         {
-            logErrorEx("L3-App", "Serial", "select() error on serial port: %s", strerror(errno));
-            break;
+            continue;
         }
-        if (activity == 0)
-            continue; // Timeout — loop back and check shutdown_requested
 
-        // Data is available — read it
-        memset(readBuffer, '\0', sizeof(readBuffer));
-        int readCount = 0;
-
-        do
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {
-            char buffer[256] = {0};
-            int bytesRead = read(SERIAL_PORT, buffer, sizeof(buffer));
-            if (bytesRead > 0)
+            // Host is not draining the port. Wait a little, but never forever.
+            if (waitedMs >= SERIAL_WRITE_TIMEOUT_MS)
             {
-                logDataEx("L3-App", "Serial", "Serial read chunk length: %d", bytesRead);
-                logDataEx("L3-App", "Serial", "Data is: %s", buffer);
+                logErrorEx("L3-App", "Serial", "Serial write timed out after %d ms (%u/%u bytes sent), host not reading",
+                           waitedMs, (unsigned)written, (unsigned)len);
+                break;
+            }
+            fd_set writefds;
+            FD_ZERO(&writefds);
+            FD_SET(SERIAL_PORT, &writefds);
+            struct timeval tv = {0, 100 * 1000};
+            select(SERIAL_PORT + 1, NULL, &writefds, NULL, &tv);
+            waitedMs += 100;
+            continue;
+        }
 
-                // Guard against overflow
-                if (readCount + bytesRead >= (int)sizeof(readBuffer) - 1)
+        // Hard error (EIO after USB disconnect, etc.) — ask the listener to reopen
+        logErrorEx("L3-App", "Serial", "Serial write failed: %s, requesting reconnect", strerror(errno));
+        IS_SERIAL_CONNECTED = 0;
+        serialReopenRequested = 1;
+        break;
+    }
+
+    pthread_mutex_unlock(&serialMutex);
+    return written == len ? (int)written : -1;
+}
+
+void *createAndListenForUSB()
+{
+    logInfoEx("Serial", "", "Going to create serial listener");
+
+    char readBuffer[1024 * 5];
+    int openFailures = 0;
+
+    // Outer loop: (re)open the port. A USB host disconnect/restart hangs up the gadget tty,
+    // and the old fd never works again, so we must close and reopen it.
+    while (!shutdown_requested)
+    {
+        int fd = openSerialPort(openFailures % SERIAL_OPEN_FAIL_LOG_EVERY == 0);
+        if (fd < 0)
+        {
+            openFailures++;
+            serialSleep(SERIAL_REOPEN_DELAY_SEC);
+            continue;
+        }
+        openFailures = 0;
+
+        pthread_mutex_lock(&serialMutex);
+        SERIAL_PORT = fd;
+        serialReopenRequested = 0;
+        pthread_mutex_unlock(&serialMutex);
+
+        logInfoEx("Serial", "", "Serial port opened, listening for commands");
+
+        // Inner loop: read commands until the port goes bad
+        while (!shutdown_requested)
+        {
+            if (serialReopenRequested)
+            {
+                closeSerialPort("write error reported");
+                break;
+            }
+
+            // Wait up to 1 second for data to be available on the serial port
+            fd_set readfds;
+            FD_ZERO(&readfds);
+            FD_SET(fd, &readfds);
+            struct timeval timeout = {1, 0}; // 1 second
+
+            int activity = select(fd + 1, &readfds, NULL, NULL, &timeout);
+            if (activity < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                logErrorEx("L3-App", "Serial", "select() error on serial port: %s", strerror(errno));
+                closeSerialPort("select error");
+                break;
+            }
+            if (activity == 0)
+                continue; // Timeout — loop back and check shutdown_requested
+
+            // Data is available — read it
+            memset(readBuffer, '\0', sizeof(readBuffer));
+            int readCount = 0;
+            bool hungUp = false;
+            bool firstRead = true;
+
+            do
+            {
+                char buffer[256] = {0};
+                int bytesRead = read(fd, buffer, sizeof(buffer));
+                if (bytesRead > 0)
                 {
-                    logErrorEx("L3-App", "Serial", "Serial read buffer overflow, discarding message");
-                    readCount = 0;
+                    firstRead = false;
+                    logDataEx("L3-App", "Serial", "Serial read chunk length: %d", bytesRead);
+                    logDataEx("L3-App", "Serial", "Data is: %.*s", bytesRead, buffer);
+
+                    // Guard against overflow
+                    if (readCount + bytesRead >= (int)sizeof(readBuffer) - 1)
+                    {
+                        logErrorEx("L3-App", "Serial", "Serial read buffer overflow, discarding message");
+                        readCount = 0;
+                        break;
+                    }
+
+                    memcpy(readBuffer + readCount, buffer, bytesRead);
+                    readCount += bytesRead;
+                }
+                else if (bytesRead == 0)
+                {
+                    // select() said readable but nothing came: the tty was hung up
+                    // (USB host disconnected / restarted).
+                    if (firstRead)
+                        hungUp = true;
                     break;
                 }
+                else
+                {
+                    if (errno == EINTR)
+                        continue;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK)
+                    {
+                        logErrorEx("L3-App", "Serial", "Serial read error: %s", strerror(errno));
+                        hungUp = true;
+                    }
+                    break;
+                }
+            } while (1);
 
-                memcpy(readBuffer + readCount, buffer, bytesRead);
-                readCount += bytesRead;
+            if (hungUp)
+            {
+                closeSerialPort("USB host disconnected");
+                break;
+            }
+
+            if (readCount == 0)
+                continue;
+
+            readBuffer[readCount] = '\0';
+            logDataEx("L3-App", "Serial", "Total data read count: %d", readCount);
+            logDataEx("L3-App", "Serial", "Complete data: %s", readBuffer);
+
+            IS_SERIAL_CONNECTED = 1;
+
+            // +1 for null terminator
+            char *data = (char *)malloc(readCount + 1);
+            if (data == NULL)
+            {
+                logErrorEx("L3-App", "Serial", "malloc failed for serial data");
+                continue;
+            }
+            memcpy(data, readBuffer, readCount);
+            data[readCount] = '\0';
+
+            logDataEx("L3-App", "Serial", "Serial received message: %s", data);
+
+            char *response = NULL;
+            if (isDataSocketCommand(data))
+            {
+                logDataEx("L3-App", "Serial", "Data socket command message received");
+                response = handleClientFetchMessage(data);
             }
             else
             {
-                break;
+                logDataEx("L3-App", "Serial", "Normal transaction data message received");
+                response = handleClientMessage(data);
             }
-        } while (1);
+            free(data);
 
-        if (readCount == 0)
-            continue;
-
-        readBuffer[readCount] = '\0';
-        logDataEx("L3-App", "Serial", "Total data read count: %d", readCount);
-        logDataEx("L3-App", "Serial", "Complete data: %s", readBuffer);
-
-        IS_SERIAL_CONNECTED = 1;
-
-        // +1 for null terminator
-        char *data = (char *)malloc(readCount + 1);
-        if (data == NULL)
-        {
-            logErrorEx("L3-App", "Serial", "malloc failed for serial data");
-            continue;
+            if (response == NULL)
+            {
+                logDataEx("L3-App", "Serial", "Null response, nothing to send");
+            }
+            else if (strlen(response) == 0)
+            {
+                logDataEx("L3-App", "Serial", "Empty response, nothing to send");
+            }
+            else
+            {
+                logDataEx("L3-App", "Serial", "Length of response: %d", strlen(response));
+                serialWrite(response, strlen(response));
+                free(response);
+            }
         }
-        memcpy(data, readBuffer, readCount);
-        data[readCount] = '\0';
 
-        logDataEx("L3-App", "Serial", "Serial received message: %s", data);
-
-        char *response = NULL;
-        if (isDataSocketCommand(data))
+        if (!shutdown_requested)
         {
-            logDataEx("L3-App", "Serial", "Data socket command message received");
-            response = handleClientFetchMessage(data);
-        }
-        else
-        {
-            logDataEx("L3-App", "Serial", "Normal transaction data message received");
-            response = handleClientMessage(data);
-        }
-        free(data);
-
-        if (response == NULL)
-        {
-            logDataEx("L3-App", "Serial", "Null response, nothing to send");
-        }
-        else if (strlen(response) == 0)
-        {
-            logDataEx("L3-App", "Serial", "Empty response, nothing to send");
-        }
-        else
-        {
-            logDataEx("L3-App", "Serial", "Length of response: %d", strlen(response));
-            write(SERIAL_PORT, response, strlen(response));
-            free(response);
+            // Give the USB host time to come back before reopening
+            serialSleep(SERIAL_REOPEN_DELAY_SEC);
         }
     }
 
-    logErrorEx("L3-App", "Serial", "Closing serial port");
-    close(SERIAL_PORT);
-    SERIAL_PORT = -1;
+    closeSerialPort("shutdown requested");
+    logErrorEx("L3-App", "Serial", "Shutdown requested, exiting USB serial listener");
     return NULL;
 }
 

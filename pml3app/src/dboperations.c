@@ -20,7 +20,7 @@
 #include "include/commandmanager.h"
 #include "include/errorcodes.h"
 #include "include/appcodes.h"
-#include "http-parser/http_util.h"
+#include "include/archivemanager.h"
 
 #define MAX_FETCH_COUNT 50
 #define HMAC_HEX_SIZE (EVP_MAX_MD_SIZE * 2 + 1)
@@ -1435,28 +1435,14 @@ char *clearFetchedData()
     logInfoEx(currentTrxType, lastPanDigit, "Going to clear all the records for the Fetch Id %d", activeFetchId);
     logDataEx(currentTrxType, lastPanDigit, "Total records to be cleared :  %d", fetchedCount);
 
-    for (int i = 0; i < fetchedCount; i++)
+    // Move to the archive db (or delete when the expiry is 0) in one atomic transaction.
+    // On failure nothing changes: the fetch id stays active so the client can ack again,
+    // and the records are returned again on the next fetch.
+    int result = archiveAcknowledgedTransactions(fetchTransactionIdList, fetchedCount);
+    if (result != 0)
     {
-        const char *query = "DELETE FROM Transactions WHERE TransactionId = ?";
-        sqlite3_stmt *statement;
-
-        if (sqlite3_prepare_v2(sqlite3Db, query, -1, &statement, NULL) != SQLITE_OK)
-        {
-            logErrorEx("FetchData", "Clear", "clearFetchedData : Failed to prepare delete query !!!");
-            return buildResponseMessage(STATUS_ERROR, ERR_SQL_STATEMENT_PREPARE_FAILED);
-        }
-
-        logDataEx(currentTrxType, lastPanDigit, "Going to delete record with Id : %s", fetchTransactionIdList[i].trxId);
-        sqlite3_bind_text(statement, 1, fetchTransactionIdList[i].trxId, -1, SQLITE_STATIC);
-
-        int result = sqlite3_step(statement);
-        if (result != SQLITE_DONE)
-        {
-            logErrorEx("FetchData", "Clear", "clearFetchedData : Failed to delete record : %d", result);
-            return buildResponseMessage(STATUS_ERROR, ERR_SQL_DELETE_FAILED);
-        }
-        logInfoEx(currentTrxType, lastPanDigit, "Delete success");
-        sqlite3_finalize(statement);
+        logErrorEx("FetchData", "Clear", "clearFetchedData : Failed to archive acknowledged records : %d", result);
+        return buildResponseMessage(STATUS_ERROR, result);
     }
 
     activeFetchId = 0;
@@ -1466,7 +1452,7 @@ char *clearFetchedData()
         memset(fetchTransactionIdList[i].trxId, 0, sizeof(fetchTransactionIdList[i].trxId));
     }
 
-    doVaccumTrxDb();
+    // doVaccumTrxDb();
 
     return buildResponseMessage(STATUS_SUCCESS, 0);
 }
@@ -1499,14 +1485,20 @@ void getFetchquery(enum fetch_mode fetchMode,
 {
     const char *trxCondition = isOnline ? "TrxBin != '00'" : "TrxBin = '00'";
 
+    // A row with a reversal still owed (e.g. TxnStatus Failure + HostStatus Success) must stay
+    // in the db until the reversal thread has sent it, so it is never handed out for clearing.
+    const char *noPendingReversal = "IFNULL(ReversalStatus, '') != 'Pending'";
+
     if (fetchMode == FETCH_MODE_FAILURE)
     {
         snprintf(buffer, size,
                  "SELECT * FROM Transactions "
                  "WHERE (HostStatus = ? or TxnStatus = ?) "
                  "and %s "
+                 "and %s "
+                 "and TransactionId != ? "
                  "order by RowId asc LIMIT ? ",
-                 trxCondition);
+                 trxCondition, noPendingReversal);
         return;
     }
 
@@ -1525,8 +1517,10 @@ void getFetchquery(enum fetch_mode fetchMode,
              "SELECT * FROM Transactions "
              "WHERE HostStatus = ? "
              "and %s "
+             "and %s "
+             "and TransactionId != ? "
              "order by RowId asc LIMIT ? ",
-             trxCondition);
+             trxCondition, noPendingReversal);
 }
 
 /**
@@ -1534,11 +1528,19 @@ void getFetchquery(enum fetch_mode fetchMode,
  **/
 char *fetchHostData(int maxRecordsRequested, enum fetch_mode fetchMode, bool isOnline)
 {
-    json_object *jobj = json_object_new_object();
-    json_object *jDataArrayObject = json_object_new_array();
-
     logDataEx(currentTrxType, lastPanDigit, "Active Fetch ID : %d", activeFetchId);
     logDataEx(currentTrxType, lastPanDigit, "Number of data requested : %d", maxRecordsRequested);
+
+    // 0 or less is rejected: a negative value would end up as "LIMIT -1" (no limit) in sqlite
+    if (maxRecordsRequested <= 0)
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "Invalid number of records requested : %d", maxRecordsRequested);
+        fetchedCount = 0;
+        return buildResponseMessage(STATUS_ERROR, ERR_FETCH_INVALID_MAX_RECORDS);
+    }
+
+    json_object *jobj = json_object_new_object();
+    json_object *jDataArrayObject = json_object_new_array();
 
     int maxRecords = maxRecordsRequested;
     if (maxRecords > MAX_FETCH_COUNT)
@@ -1567,11 +1569,21 @@ char *fetchHostData(int maxRecordsRequested, enum fetch_mode fetchMode, bool isO
         return buildResponseMessage(STATUS_ERROR, ERR_SQL_STATEMENT_PREPARE_FAILED);
     }
 
+    // The transaction being processed right now (host done, card write / second tap still going on)
+    // can still change and may need a reversal, so it is not handed out until it is completed.
+    char inFlightTrxId[sizeof(currentTxnData.transactionId)] = {0};
+    if (appData.status != APP_STATUS_READY)
+    {
+        safe_strcpy(inFlightTrxId, sizeof(inFlightTrxId), currentTxnData.transactionId);
+        logDataEx(currentTrxType, lastPanDigit, "Transaction in progress, excluded from fetch : %s", inFlightTrxId);
+    }
+
     if (fetchMode == FETCH_MODE_FAILURE)
     {
         sqlite3_bind_text(statement, 1, STATUS_FAILURE, -1, SQLITE_STATIC);
         sqlite3_bind_text(statement, 2, STATUS_FAILURE, -1, SQLITE_STATIC);
-        sqlite3_bind_int(statement, 3, maxRecords);
+        sqlite3_bind_text(statement, 3, inFlightTrxId, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(statement, 4, maxRecords);
     }
     else if (fetchMode == FETCH_MODE_PENDING)
     {
@@ -1580,17 +1592,28 @@ char *fetchHostData(int maxRecordsRequested, enum fetch_mode fetchMode, bool isO
     else
     {
         sqlite3_bind_text(statement, 1, STATUS_SUCCESS, -1, SQLITE_STATIC);
-        sqlite3_bind_int(statement, 2, maxRecords);
+        sqlite3_bind_text(statement, 2, inFlightTrxId, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(statement, 3, maxRecords);
     }
 
-    while (sqlite3_step(statement) != SQLITE_DONE)
+    // Only real rows are taken; a busy / error result stops the read instead of being treated as a row
+    int stepResult = SQLITE_DONE;
+    while (fetchedCount < maxRecords && (stepResult = sqlite3_step(statement)) == SQLITE_ROW)
     {
         TransactionTable trxData = populateTableData(statement);
         safe_strcpy(fetchTransactionIdList[fetchedCount].trxId, sizeof(fetchTransactionIdList[fetchedCount].trxId),
                     trxData.transactionId);
-        json_object_array_add(jDataArrayObject, getJsonTxnData(trxData));
+        json_object *jTxnData = getJsonTxnData(trxData);
+        addRawResponseJson(jTxnData, statement);
+        json_object_array_add(jDataArrayObject, jTxnData);
         printTransactionRow(trxData);
         fetchedCount++;
+    }
+
+    if (stepResult != SQLITE_ROW && stepResult != SQLITE_DONE)
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "fetchHostData : read stopped with sqlite error : %d (%s)",
+                   stepResult, sqlite3_errmsg(sqlite3Db));
     }
 
     sqlite3_finalize(statement);
@@ -2160,6 +2183,70 @@ json_object *getJsonTxnData(TransactionTable trxData)
     json_object_object_add(jDataObject, "acqUniqueTransactionId", json_object_new_string(trxData.acqUniqueTransactionId));
 
     return jDataObject;
+}
+
+/**
+ * Store the raw host response (hex string) for a transaction.
+ * Kept out of TransactionTable on purpose (it is copied by value and stacked in arrays).
+ **/
+void updateHostRawResponse(const char *transactionId, enum host_raw_response_type type, const char *rawResponseHex)
+{
+    if (transactionId == NULL || rawResponseHex == NULL || rawResponseHex[0] == '\0')
+    {
+        logDataEx(currentTrxType, lastPanDigit, "updateHostRawResponse : no raw response to store");
+        return;
+    }
+
+    const char *query = (type == HOST_RAW_RESPONSE_REVERSAL)
+                            ? "UPDATE Transactions SET ReversalRawResponse = ? WHERE TransactionId = ?"
+                            : "UPDATE Transactions SET HostRawResponse = ? WHERE TransactionId = ?";
+
+    sqlite3_stmt *statement;
+    if (sqlite3_prepare_v2(sqlite3Db, query, -1, &statement, NULL) != SQLITE_OK)
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "updateHostRawResponse : Failed to prepare update query : %s",
+                   sqlite3_errmsg(sqlite3Db));
+        return;
+    }
+
+    sqlite3_bind_text(statement, 1, rawResponseHex, -1, SQLITE_STATIC);
+    sqlite3_bind_text(statement, 2, transactionId, -1, SQLITE_STATIC);
+
+    int result = sqlite3_step(statement);
+    if (result != SQLITE_DONE)
+    {
+        logErrorEx(currentTrxType, lastPanDigit, "updateHostRawResponse : Failed to update record : %d", result);
+    }
+    else
+    {
+        logDataEx(currentTrxType, lastPanDigit, "updateHostRawResponse success for : %s (type %d)", transactionId, type);
+    }
+    sqlite3_finalize(statement);
+}
+
+/**
+ * Add the raw host response columns of the current row (SELECT *) to the json object.
+ * Looked up by column name so it does not depend on column position.
+ **/
+void addRawResponseJson(json_object *jDataObject, sqlite3_stmt *statement)
+{
+    const char *hostRaw = NULL;
+    const char *reversalRaw = NULL;
+
+    int columnCount = sqlite3_column_count(statement);
+    for (int i = 0; i < columnCount; i++)
+    {
+        const char *name = sqlite3_column_name(statement, i);
+        if (name == NULL)
+            continue;
+        if (strcmp(name, "HostRawResponse") == 0)
+            hostRaw = (const char *)sqlite3_column_text(statement, i);
+        else if (strcmp(name, "ReversalRawResponse") == 0)
+            reversalRaw = (const char *)sqlite3_column_text(statement, i);
+    }
+
+    json_object_object_add(jDataObject, "hostRawResponse", json_object_new_string(hostRaw ? hostRaw : ""));
+    json_object_object_add(jDataObject, "reversalRawResponse", json_object_new_string(reversalRaw ? reversalRaw : ""));
 }
 
 /**

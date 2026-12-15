@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 
 #include <libpay/tlv.h>
 #include <feig/feclr.h>
@@ -77,10 +78,6 @@ extern bool isSecondTap;
 extern struct applicationConfig appConfig;
 extern struct applicationData appData;
 extern struct transactionData currentTxnData;
-extern int isWriteCardCommand;
-extern char writeCardAmount[13];
-extern char writeCardServiceData[193];
-extern int isServiceDataAvailable;
 extern long long deAzCompletedTime;
 extern long long deEvent;
 extern pthread_mutex_t lockRupayService;
@@ -233,8 +230,13 @@ int c13_service_signal_req_pre_gpo_handling(struct tlv *tlv_req, struct tlv **tl
 
     if (currentTxnData.cardPresentedSent && isSecondTap == false)
     {
-        logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, DECLINING IT");
-        return EMVCO_RC_FAIL;
+        // A card (the same one re-tapped, or a different one) came in while this transaction
+        // already reported its card. EMVCO_RC_FAIL here only makes the kernel skip the service
+        // and approve a plain payment, so abort the transaction through the kernel instead.
+        logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, ABORTING THE TRANSACTION (pre GPO)");
+        uint8_t transactionControl[1] = {0x01}; // abort transaction -> End Application
+        *tlv_reply = tlv_new(FEIG_C13_ID_TRANSACTION_CONTROL, 1, transactionControl);
+        return EMVCO_RC_OK;
     }
 
     if (strcmp(currentTxnData.trxType, TRXTYPE_SERVICE_CREATE) == 0)
@@ -741,8 +743,11 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
 
     if (currentTxnData.cardPresentedSent && isSecondTap == false)
     {
-        logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, DECLINING IT");
-        return EMVCO_RC_FAIL;
+        // Same reason as in pre GPO: decline through the kernel (AAC), not EMVCO_RC_FAIL.
+        logErrorEx(currentTrxType, lastPanDigit, "ALREADY CARD PRESENTED, DECLINING THE TRANSACTION (AAC)");
+        uint8_t declineCertificateType[1] = {0x00}; // Transaction Certificate Type 0x00 -> AAC
+        *tlv_reply = tlv_new(FEIG_C13_ID_TRANSACTION_CERTIFICATE_TYPE, 1, declineCertificateType);
+        return EMVCO_RC_OK;
     }
 
     int rc = EMVCO_RC_OK;
@@ -911,6 +916,13 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
         }
     }
 
+    // Purchase with amount from the client: start accepting write_card for this card before
+    // "card presented" goes out, and drop any write_card left over from an earlier card.
+    if (appData.trxTypeBin == 0x00 && appData.amountKnownAtStart == 0)
+    {
+        beginWriteCardWait();
+    }
+
     pthread_mutex_lock(&lockRupayService);
     // changeAppState(APP_STATUS_CARD_PRESENTED);
     appData.status = APP_STATUS_CARD_PRESENTED;
@@ -1012,23 +1024,25 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
             logInfoEx(currentTrxType, lastPanDigit, "Amount to be updated here, wait for the write card");
             logInfoEx(currentTrxType, lastPanDigit, "Going to wait for write command for : %d ms", appData.writeCardWaitTimeMs);
 
-            int msec = 0, trigger = appData.writeCardWaitTimeMs; // ms
-            clock_t before = clock();
+            long long trigger = appData.writeCardWaitTimeMs; // ms
+            struct timespec waitStart, waitNow;
+            clock_gettime(CLOCK_MONOTONIC, &waitStart);
             int writeCommand = 0;
+
+            // Write card taken for this card only (see beginWriteCardWait / takeWriteCardCommand)
+            char wcAmount[13] = {0};
+            char wcServiceData[193] = {0};
+            int wcHasServiceData = 0;
 
             long long eventAmount = getCurrentSeconds();
             if (appConfig.isTimingEnabled)
                 logTimeWarnData("GAC, Waiting for Amount : %lld", eventAmount);
 
-            do
+            while (1)
             {
-                clock_t difference = clock() - before;
-                msec = difference * 1000 / CLOCKS_PER_SEC;
-
-                pthread_mutex_lock(&lockRupayService);
-                writeCommand = isWriteCardCommand;
-                pthread_mutex_unlock(&lockRupayService);
-
+                writeCommand = takeWriteCardCommand(wcAmount, sizeof(wcAmount),
+                                                    wcServiceData, sizeof(wcServiceData),
+                                                    &wcHasServiceData);
                 if (writeCommand == 1)
                 {
                     displayLight(LED_ST_WRITE_SUCCESS);
@@ -1036,7 +1050,17 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
                     break;
                 }
 
-            } while (msec < trigger);
+                clock_gettime(CLOCK_MONOTONIC, &waitNow);
+                long long msec = (long long)(waitNow.tv_sec - waitStart.tv_sec) * 1000 +
+                                 (waitNow.tv_nsec - waitStart.tv_nsec) / 1000000;
+                if (msec >= trigger)
+                    break;
+
+                usleep(1000); // 1 ms, avoid busy spin
+            }
+
+            // Stop accepting write_card for this card, whether it came or not
+            endWriteCardWait();
 
             long long eventAmountEnd = getCurrentSeconds();
             if (appConfig.isTimingEnabled)
@@ -1046,8 +1070,8 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
             }
 
             logDataEx(currentTrxType, lastPanDigit, "Write Card command : %d", writeCommand);
-            logDataEx(currentTrxType, lastPanDigit, "Write Card amount : %s", writeCardAmount);
-            logDataEx(currentTrxType, lastPanDigit, "Write card service Data : %s", writeCardServiceData);
+            logDataEx(currentTrxType, lastPanDigit, "Write Card amount : %s", wcAmount);
+            logDataEx(currentTrxType, lastPanDigit, "Write card service Data : %s", wcServiceData);
 
             if (writeCommand == 0)
             {
@@ -1059,13 +1083,8 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
                 return EMVCO_RC_OK;
             }
 
-            // Reset
-            pthread_mutex_lock(&lockRupayService);
-            isWriteCardCommand = 0;
-            pthread_mutex_unlock(&lockRupayService);
-
             // Copy the amount
-            uint64_t userAmount = strtol(writeCardAmount, NULL, 10);
+            uint64_t userAmount = strtol(wcAmount, NULL, 10);
             logDataEx(currentTrxType, lastPanDigit, "Amount by User = %llu.%02llu", userAmount / 100, userAmount % 100);
             logDataEx(currentTrxType, lastPanDigit, "Contactless Limit : %llu.%02llu", appConfig.purchaseLimitAmount / 100, appConfig.purchaseLimitAmount % 100);
 
@@ -1098,11 +1117,11 @@ int c13_service_signal_req_gac_handling(struct fetpf *client, struct tlv *tlv_re
             }
             */
 
-            logDataEx(currentTrxType, lastPanDigit, "Rupay Service, Service Data Received : %s", writeCardServiceData);
-            if (isServiceDataAvailable == 1)
+            logDataEx(currentTrxType, lastPanDigit, "Rupay Service, Service Data Received : %s", wcServiceData);
+            if (wcHasServiceData == 1)
             {
                 logDataEx(currentTrxType, lastPanDigit, "Service data available");
-                hexToByte(writeCardServiceData, serviceTerminalData);
+                hexToByte(wcServiceData, serviceTerminalData);
             }
             else
             {

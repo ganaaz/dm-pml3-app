@@ -49,10 +49,15 @@ extern pthread_mutex_t lockFeigTrx;
  **/
 static pthread_mutex_t searchCardLock = PTHREAD_MUTEX_INITIALIZER;
 
+// Write card state, shared with the transaction thread. Guarded by doLock() / doUnLock().
 int isWriteCardCommand = 0;
-int isServiceDataAvailable = 0;
+int isAwaitingWriteCard = 0;     // set only while a card is waiting for its write_card
+int writeCardHasServiceData = 0; // service data flag captured with the write_card
 char writeCardAmount[13];
 char writeCardServiceData[193];
+
+// Parsed per message by the socket thread
+int isServiceDataAvailable = 0;
 
 int isGateOpenAvailable = 0;
 bool gateOpenStatus;
@@ -212,10 +217,10 @@ char *handleClientFetchMessage(const char *data)
  **/
 char *handleClientMessage(const char *data)
 {
-    doLock();
-    isWriteCardCommand = 0;
+    // A pending write_card is no longer cleared by every message: the transaction thread
+    // clears it when a card starts waiting (beginWriteCardWait), which is what keeps a
+    // late write_card from reaching the next card.
     isServiceDataAvailable = 0;
-    doUnLock();
 
     struct message reqMessage = parseMessage(data);
 
@@ -527,27 +532,34 @@ char *handleClientMessage(const char *data)
             logDataEx("L3-App", "Command", "There is no card presented, so nothing to write");
             return buildResponseMessage(STATUS_ERROR, ERR_CARD_NOT_PRESENTED);
         }
-        safe_strcpy(writeCardAmount, sizeof(writeCardAmount), reqMessage.wCard.amount);
         toUpper(reqMessage.wCard.serviceData);
 
         logDataEx("L3-App", "Command", "Service data available : %d", isServiceDataAvailable);
         logDataEx("L3-App", "Command", "Service data value : %s", reqMessage.wCard.serviceData);
 
-        if (isServiceDataAvailable == 1)
-        {
-            safe_strcpy(writeCardServiceData, sizeof(writeCardServiceData), reqMessage.wCard.serviceData);
-            logDataEx("L3-App", "Command", "Service data available : %s", writeCardServiceData);
-        }
-        else
-        {
-            logDataEx("L3-App", "Command", "No Service data available");
-        }
-
-        logInfoEx("Command", "", "Write card message received with amount %s, will be processed by transaction.", writeCardAmount);
-
         doLock();
+        if (isAwaitingWriteCard == 0)
+        {
+            doUnLock();
+            logWarnEx("Command", "", "Write card with amount %s received but no card is waiting for it, rejecting", reqMessage.wCard.amount);
+            return buildResponseMessage(STATUS_ERROR, ERR_CARD_NOT_PRESENTED);
+        }
+
+        safe_strcpy(writeCardAmount, sizeof(writeCardAmount), reqMessage.wCard.amount);
+        writeCardHasServiceData = isServiceDataAvailable;
+        if (isServiceDataAvailable == 1)
+            safe_strcpy(writeCardServiceData, sizeof(writeCardServiceData), reqMessage.wCard.serviceData);
+        else
+            writeCardServiceData[0] = '\0';
         isWriteCardCommand = 1;
         doUnLock();
+
+        if (writeCardHasServiceData == 1)
+            logDataEx("L3-App", "Command", "Service data available : %s", reqMessage.wCard.serviceData);
+        else
+            logDataEx("L3-App", "Command", "No Service data available");
+
+        logInfoEx("Command", "", "Write card message received with amount %s, will be processed by transaction.", reqMessage.wCard.amount);
         return "";
     }
 
@@ -1254,4 +1266,57 @@ void changeAppState(enum app_status status)
     }
 
     free(response);
+}
+
+/**
+ * Called by the transaction thread just before "card presented" is sent for a card
+ * that will wait for write_card. Drops any write_card left over from an earlier card
+ * and starts accepting write_card for this card.
+ **/
+void beginWriteCardWait(void)
+{
+    doLock();
+    if (isWriteCardCommand == 1)
+        logWarnEx("Command", "", "Discarding a stale write card with amount %s", writeCardAmount);
+    isWriteCardCommand = 0;
+    writeCardHasServiceData = 0;
+    writeCardAmount[0] = '\0';
+    writeCardServiceData[0] = '\0';
+    isAwaitingWriteCard = 1;
+    doUnLock();
+}
+
+/**
+ * Called by the transaction thread when the card stops waiting for write_card
+ * (write taken, timeout, decline or end of transaction). Any write_card after this is rejected.
+ **/
+void endWriteCardWait(void)
+{
+    doLock();
+    isAwaitingWriteCard = 0;
+    isWriteCardCommand = 0;
+    doUnLock();
+}
+
+/**
+ * Takes the pending write_card, if any, and ends the wait.
+ * Returns 1 when a write_card was taken, 0 otherwise.
+ **/
+int takeWriteCardCommand(char *amount, size_t amountSize,
+                         char *serviceData, size_t serviceDataSize,
+                         int *hasServiceData)
+{
+    int taken = 0;
+    doLock();
+    if (isWriteCardCommand == 1)
+    {
+        safe_strcpy(amount, amountSize, writeCardAmount);
+        safe_strcpy(serviceData, serviceDataSize, writeCardServiceData);
+        *hasServiceData = writeCardHasServiceData;
+        isWriteCardCommand = 0;
+        isAwaitingWriteCard = 0;
+        taken = 1;
+    }
+    doUnLock();
+    return taken;
 }

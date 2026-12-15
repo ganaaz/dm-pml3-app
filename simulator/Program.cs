@@ -20,8 +20,8 @@ namespace Simulator
 {
     class Program
     {
-        private static DateTime releaseDate = new DateTime(2026, 11, 19);
-        private static bool requestUser = false;
+        private static DateTime releaseDate = new DateTime(2026, 12, 15);
+        private static bool requestUser = true;
         public static string LocalIPForAirtel = "192.168.50.20";
         //public static string LocalIPForPayTM = "192.168.29.248";
         private static string l3Server = "192.168.50.40";
@@ -60,7 +60,7 @@ namespace Simulator
         {
             Console.WriteLine("-------------------------------------------");
             Console.WriteLine("Datamatics Transit Gate Application for PML3");
-            Console.WriteLine("Version : 1.0.10");
+            Console.WriteLine("Version : 1.0.11");
             Console.WriteLine($"Release Date : {releaseDate.ToLongDateString()}");
             Console.WriteLine("-------------------------------------------");
 

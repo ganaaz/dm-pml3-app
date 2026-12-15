@@ -22,8 +22,8 @@
 #include "include/abtinittable.h"
 #include "include/archivemanager.h"
 
-#define VERSION "1.0.10"
-#define RELEASE_DATE "19-Nov-2026"
+#define VERSION "1.0.11"
+#define RELEASE_DATE "15-Dec-2026"
 
 struct applicationConfig appConfig;
 struct applicationData appData;
